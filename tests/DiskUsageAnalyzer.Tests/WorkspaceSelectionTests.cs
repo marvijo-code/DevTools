@@ -13,12 +13,37 @@ public sealed class WorkspaceSelectionTests
     [InlineData(MainContentTab.WorkflowExplorer, "Selected Run")]
     [InlineData(MainContentTab.DiskUsage, "Storage Overview")]
     [InlineData(MainContentTab.Resources, "System Overview")]
+    [InlineData(MainContentTab.OpenWork, "Open Work")]
+    [InlineData(MainContentTab.Worktrees, "Worktree Details")]
+    [InlineData(MainContentTab.Projects, "Project Cleaner")]
     public void EachWorkspaceHasOnlyItsOwnContext(MainContentTab tab, string title)
     {
         var context = WorkspaceContext.For(tab);
         Assert.Equal(title, context.Title);
-        Assert.Single(new[] { context.ShowRuns, context.ShowProcesses, context.ShowStorage, context.ShowSystem }, value => value);
+        Assert.Single(
+            new[]
+            {
+                context.ShowRuns,
+                context.ShowProcesses,
+                context.ShowStorage,
+                context.ShowSystem,
+                context.ShowOpenWork,
+                context.ShowWorktrees,
+                context.ShowProjects
+            },
+            value => value);
         Assert.Equal(tab == MainContentTab.WorkflowExplorer, context.ShowRuns);
+    }
+
+    [Fact]
+    public void StorageContextSelection_FormatsPriorityLabelsClearly()
+    {
+        Assert.Contains("High priority", DevTools.Models.StorageContextSelection.FormatPriorityLabel(
+            new DevTools.Services.FolderSizes.FolderPriorityResult(DevTools.Services.FolderSizes.FolderPriorityTier.High, 300)));
+        Assert.Contains("Low priority", DevTools.Models.StorageContextSelection.FormatPriorityLabel(
+            new DevTools.Services.FolderSizes.FolderPriorityResult(DevTools.Services.FolderSizes.FolderPriorityTier.Low, -200)));
+        Assert.Equal("Normal priority", DevTools.Models.StorageContextSelection.FormatPriorityLabel(
+            new DevTools.Services.FolderSizes.FolderPriorityResult(DevTools.Services.FolderSizes.FolderPriorityTier.Normal, 0)));
     }
 
     [Fact]

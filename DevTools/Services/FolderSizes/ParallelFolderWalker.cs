@@ -23,25 +23,28 @@ public sealed class ParallelFolderWalker
         CancellationToken cancellationToken,
         int? workerCount = null,
         bool prioritize = false,
-        bool measureAllocation = false)
+        bool measureAllocation = false,
+        FolderPriorityRanker? priorityRanker = null)
     {
         return Task.Run(() => Scan(rootPath, progress, cancellationToken, workerCount, prioritize, volumeShare: 1,
-                measureAllocation: !prioritize || measureAllocation),
+                measureAllocation: !prioritize || measureAllocation, pauseBackgroundScans: false, priorityRanker),
             cancellationToken);
     }
 
     internal Task<FolderTree> ScanVolumeAsync(string rootPath, IProgress<FolderScanProgress>? progress,
-        CancellationToken cancellationToken, int volumeShare, bool measureAllocation = true)
+        CancellationToken cancellationToken, int volumeShare, bool measureAllocation = true,
+        FolderPriorityRanker? priorityRanker = null)
     {
         return Task.Run(() => Scan(rootPath, progress, cancellationToken, workerCount: null, prioritize: false, volumeShare,
-                measureAllocation),
+                measureAllocation, pauseBackgroundScans: false, priorityRanker),
             cancellationToken);
     }
 
-    internal Task<FolderTree> ScanPriorityFolderAsync(string rootPath, CancellationToken cancellationToken, bool measureAllocation)
+    internal Task<FolderTree> ScanPriorityFolderAsync(string rootPath, CancellationToken cancellationToken, bool measureAllocation,
+        FolderPriorityRanker? priorityRanker = null)
     {
         return Task.Run(() => Scan(rootPath, progress: null, cancellationToken, workerCount: null, prioritize: true,
-                volumeShare: 1, measureAllocation, pauseBackgroundScans: true),
+                volumeShare: 1, measureAllocation, pauseBackgroundScans: true, priorityRanker),
             cancellationToken);
     }
 
@@ -50,8 +53,9 @@ public sealed class ParallelFolderWalker
     /// </param>
     private static FolderTree Scan(string rootPath, IProgress<FolderScanProgress>? progress,
         CancellationToken cancellationToken, int? workerCount, bool prioritize, int volumeShare, bool measureAllocation,
-        bool pauseBackgroundScans = false)
+        bool pauseBackgroundScans = false, FolderPriorityRanker? priorityRanker = null)
     {
+        var ranker = priorityRanker ?? FolderPriorityRanker.Shared;
         using var errorMode = WindowsVolumePaths.SuppressCriticalErrors();
         var fullRoot = Path.GetFullPath(rootPath);
         var driveRoot = FolderTree.NormalizeRoot(fullRoot);
@@ -91,15 +95,15 @@ public sealed class ParallelFolderWalker
         var scanToken = workerCancellation.Token;
         var logicalSubfolders = !measureAllocation && progress is not null
             ? new LogicalFolderWalk(fullRoot, startNode, builder, builderLock) : null;
-        // Work down each branch in the logical pass so more subtrees finish while the drive is still being read.
-        using var queue = logicalSubfolders is null
-            ? new BlockingCollection<WalkJob>()
-            : new BlockingCollection<WalkJob>(new ConcurrentStack<WalkJob>());
+        // Prioritize frequently/recently accessed branches first (High -> Normal -> Low).
+        // Within each tier, work depth-first in the logical pass so hot subtrees complete and display fast.
+        var depthFirst = logicalSubfolders is not null;
+        using var queue = new PriorityWalkQueue(depthFirst);
         var pending = 1;
         var queuedStreamBatches = 0;
         long filesSeen = 0;
         List<CompletedFolderSize>? completedFolders = progress is null ? null : [];
-        queue.Add(new WalkJob(startNode, fullRoot), scanToken);
+        queue.Add(new WalkJob(startNode, fullRoot, Priority: FolderPriorityTier.High), FolderPriorityTier.High);
 
         var workers = workerCount is int requested
             ? Math.Clamp(requested, 1, 16)
@@ -153,7 +157,8 @@ public sealed class ParallelFolderWalker
                     }
                 }
 
-                queue.Add(new WalkJob(node, null, Streams: batch, Branch: branch), scanToken);
+                var streamPriority = branch?.Priority ?? FolderPriorityTier.Normal;
+                queue.Add(new WalkJob(node, null, Streams: batch, Branch: branch, Priority: streamPriority), streamPriority);
                 queued = true;
                 return true;
             }
@@ -167,22 +172,77 @@ public sealed class ParallelFolderWalker
             }
         }
 
-        void QueueChildJobs(int firstNode, string parentPath, List<string> names, FolderBranch? branch, bool startBranches)
+        void QueueChildJobs(int firstNode, string parentPath, List<string> names, FolderBranch? branch, bool startBranches, int depth)
         {
             if (names.Count == 0)
             {
                 return;
             }
 
-            var batchSize = startBranches ? 1 : GetDirectoryBatchSize(names.Count, workers);
+            if (startBranches || depth == 0)
+            {
+                var ranked = new (int Node, string Path, FolderPriorityResult Priority)[names.Count];
+                var now = DateTimeOffset.UtcNow;
+                for (var index = 0; index < names.Count; index++)
+                {
+                    var childPath = Path.Combine(parentPath, names[index]);
+                    var lastWriteUtc = TryReadDirectoryLastWriteUtc(childPath);
+                    ranked[index] = (firstNode + index, childPath, ranker.Classify(childPath, lastWriteUtc, lastAccessTimeUtc: null, now));
+                }
+
+                Array.Sort(ranked, static (left, right) =>
+                {
+                    var byTier = left.Priority.Tier.CompareTo(right.Priority.Tier);
+                    if (byTier != 0)
+                    {
+                        return byTier;
+                    }
+
+                    var byScore = right.Priority.Score.CompareTo(left.Priority.Score);
+                    if (byScore != 0)
+                    {
+                        return byScore;
+                    }
+
+                    return StringComparer.OrdinalIgnoreCase.Compare(left.Path, right.Path);
+                });
+
+                Interlocked.Add(ref pending, ranked.Length);
+                if (depthFirst)
+                {
+                    // Stack (LIFO): push lowest-priority item first so the highest-scoring folder pops first.
+                    for (var index = ranked.Length - 1; index >= 0; index--)
+                    {
+                        var item = ranked[index];
+                        var childBranch = startBranches ? new FolderBranch(item.Path, item.Priority.Tier) : branch;
+                        queue.Add(new WalkJob(item.Node, item.Path, Branch: childBranch, Priority: item.Priority.Tier, Depth: depth + 1), item.Priority.Tier);
+                    }
+                }
+                else
+                {
+                    for (var index = 0; index < ranked.Length; index++)
+                    {
+                        var item = ranked[index];
+                        var childBranch = startBranches ? new FolderBranch(item.Path, item.Priority.Tier) : branch;
+                        queue.Add(new WalkJob(item.Node, item.Path, Branch: childBranch, Priority: item.Priority.Tier, Depth: depth + 1), item.Priority.Tier);
+                    }
+                }
+
+                return;
+            }
+
+            var inheritedPriority = branch?.Priority ?? FolderPriorityTier.Normal;
+            var batchSize = GetDirectoryBatchSize(names.Count, workers);
             Interlocked.Add(ref pending, 1 + (names.Count - 1) / batchSize);
             if (batchSize == 1)
             {
                 for (var index = 0; index < names.Count; index++)
                 {
                     var childPath = Path.Combine(parentPath, names[index]);
-                    var childBranch = startBranches ? new FolderBranch(childPath) : branch;
-                    queue.Add(new WalkJob(firstNode + index, childPath, Branch: childBranch), scanToken);
+                    var childPriority = depth <= 2
+                        ? CombinePriority(inheritedPriority, ranker.Classify(childPath).Tier)
+                        : inheritedPriority;
+                    queue.Add(new WalkJob(firstNode + index, childPath, Branch: branch, Priority: childPriority, Depth: depth + 1), childPriority);
                 }
 
                 return;
@@ -193,7 +253,7 @@ public sealed class ParallelFolderWalker
             for (var offset = 0; offset < children.Length; offset += batchSize)
             {
                 var length = Math.Min(batchSize, children.Length - offset);
-                queue.Add(new WalkJob(firstNode + offset, parentPath, children.AsMemory(offset, length), Branch: branch), scanToken);
+                queue.Add(new WalkJob(firstNode + offset, parentPath, children.AsMemory(offset, length), Branch: branch, Priority: inheritedPriority, Depth: depth + 1), inheritedPriority);
             }
         }
 
@@ -288,7 +348,7 @@ public sealed class ParallelFolderWalker
                 DirectoryAllocationReader.TryScheduleStreams? scheduleStreams = shareStreamJobs
                     ? (int node, SafeFileHandle hint, ReadOnlySpan<ulong> ids) => TryQueueStreams(node, hint, ids, currentBranch)
                     : null;
-                foreach (var (node, directory, children, streams, branch) in queue.GetConsumingEnumerable(scanToken))
+                foreach (var (node, directory, children, streams, branch, _, depth) in queue.GetConsumingEnumerable(scanToken))
                 {
                     currentBranch = branch;
                     using var hint = streams?.Hint;
@@ -315,21 +375,21 @@ public sealed class ParallelFolderWalker
 
                     if (children.IsEmpty)
                     {
-                        ProcessDirectory(node, directory!);
+                        ProcessDirectory(node, directory!, depth);
                     }
                     else
                     {
                         var names = children.Span;
                         for (var index = 0; index < names.Length; index++)
                         {
-                            ProcessDirectory(node + index, Path.Combine(directory!, names[index]));
+                            ProcessDirectory(node + index, Path.Combine(directory!, names[index]), depth);
                         }
                     }
 
                     CompleteWork();
                 }
 
-                void ProcessDirectory(int node, string path)
+                void ProcessDirectory(int node, string path, int depth)
                 {
                     WaitForScanSlot();
                     long bytes = 0;
@@ -373,11 +433,11 @@ public sealed class ParallelFolderWalker
                         }
 
                         firstChild = builder.AppendEnumeratedChildren(node, subfolders);
-                        logicalSubfolders?.FinishListing(node, firstChild, subfolders.Count, bytes, incomplete);
+                        logicalSubfolders?.FinishListing(node, firstChild, subfolders.Count, bytes, incomplete, files);
                         FinishBranchWork(currentBranch, subfolders.Count, bytes, allocatedBytes, files, incomplete, incompleteAllocation);
                     }
 
-                    QueueChildJobs(firstChild, path, subfolders, currentBranch, completedFolders is not null && node == startNode);
+                    QueueChildJobs(firstChild, path, subfolders, currentBranch, completedFolders is not null && node == startNode, depth);
                     Interlocked.Add(ref filesSeen, files);
                 }
             }
@@ -524,18 +584,162 @@ public sealed class ParallelFolderWalker
         childCount < MaximumDirectoriesPerJob ? 1 :
             Math.Min(MaximumDirectoriesPerJob, 1 + (childCount - 1) / (workers * 2));
 
-    private readonly record struct WalkJob(int Node, string? Path, ReadOnlyMemory<string> Children = default,
-        StreamBatch? Streams = null, FolderBranch? Branch = null);
+    private static DateTime? TryReadDirectoryLastWriteUtc(string path)
+    {
+        try
+        {
+            var timestamp = Directory.GetLastWriteTimeUtc(path);
+            return timestamp > DateTime.UnixEpoch ? timestamp : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
-    private sealed class FolderBranch(string path)
+    private static FolderPriorityTier CombinePriority(FolderPriorityTier inherited, FolderPriorityTier child) =>
+        child == FolderPriorityTier.Low
+            ? FolderPriorityTier.Low
+            : inherited == FolderPriorityTier.High || child == FolderPriorityTier.High
+                ? FolderPriorityTier.High
+                : FolderPriorityTier.Normal;
+
+    private readonly record struct WalkJob(int Node, string? Path, ReadOnlyMemory<string> Children = default,
+        StreamBatch? Streams = null, FolderBranch? Branch = null,
+        FolderPriorityTier Priority = FolderPriorityTier.Normal, int Depth = 0);
+
+    private sealed class FolderBranch(string path, FolderPriorityTier priority = FolderPriorityTier.Normal)
     {
         public string Path { get; } = path;
+        public FolderPriorityTier Priority { get; } = priority;
         public int Pending = 1;
         public long LogicalBytes;
         public long AllocatedBytes;
         public long Files;
         public bool Incomplete;
         public bool IncompleteAllocation;
+    }
+
+    /// <summary>
+    /// Thread-safe 3-tier priority work queue (High -> Normal -> Low) supporting FIFO or LIFO within each tier.
+    /// </summary>
+    private sealed class PriorityWalkQueue : IDisposable
+    {
+        private readonly object _sync = new();
+        private readonly bool _depthFirst;
+        private readonly Stack<WalkJob>[] _stacks;
+        private readonly Queue<WalkJob>[] _queues;
+        private readonly SemaphoreSlim _itemsAvailable = new(0);
+        private bool _completed;
+        private int _count;
+
+        public PriorityWalkQueue(bool depthFirst)
+        {
+            _depthFirst = depthFirst;
+            _stacks = [new Stack<WalkJob>(), new Stack<WalkJob>(), new Stack<WalkJob>()];
+            _queues = [new Queue<WalkJob>(), new Queue<WalkJob>(), new Queue<WalkJob>()];
+        }
+
+        public int Count => Volatile.Read(ref _count);
+
+        public void Add(WalkJob job, FolderPriorityTier priority)
+        {
+            var bucket = (int)priority;
+            lock (_sync)
+            {
+                if (_completed)
+                {
+                    return;
+                }
+
+                if (_depthFirst)
+                {
+                    _stacks[bucket].Push(job);
+                }
+                else
+                {
+                    _queues[bucket].Enqueue(job);
+                }
+
+                _count++;
+            }
+
+            _itemsAvailable.Release();
+        }
+
+        public void CompleteAdding()
+        {
+            lock (_sync)
+            {
+                if (_completed)
+                {
+                    return;
+                }
+
+                _completed = true;
+            }
+
+            // Wake any waiting workers.
+            _itemsAvailable.Release(64);
+        }
+
+        public bool TryTake(out WalkJob job)
+        {
+            lock (_sync)
+            {
+                for (var bucket = 0; bucket < 3; bucket++)
+                {
+                    if (_depthFirst)
+                    {
+                        if (_stacks[bucket].Count > 0)
+                        {
+                            job = _stacks[bucket].Pop();
+                            _count--;
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        if (_queues[bucket].Count > 0)
+                        {
+                            job = _queues[bucket].Dequeue();
+                            _count--;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            job = default;
+            return false;
+        }
+
+        public IEnumerable<WalkJob> GetConsumingEnumerable(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                if (TryTake(out var job))
+                {
+                    yield return job;
+                    continue;
+                }
+
+                lock (_sync)
+                {
+                    if (_completed && _count == 0)
+                    {
+                        yield break;
+                    }
+                }
+
+                _itemsAvailable.Wait(cancellationToken);
+            }
+        }
+
+        public void Dispose()
+        {
+            _itemsAvailable.Dispose();
+        }
     }
 
     internal sealed class LogicalFolderWalk
@@ -560,7 +764,7 @@ public sealed class ParallelFolderWalker
 
         // The worker holds the builder lock and registers each child before its job is queued.
 
-        public void FinishListing(int node, int firstChild, int childCount, long bytes, bool incomplete)
+        public void FinishListing(int node, int firstChild, int childCount, long bytes, bool incomplete, long directFiles = 0)
         {
             if (childCount > 0)
             {
@@ -572,6 +776,7 @@ public sealed class ParallelFolderWalker
             folders[node].FirstChild = firstChild;
             folders[node].ChildCount = childCount;
             folders[node].RemainingChildren = childCount;
+            folders[node].HasDirectFiles = directFiles > 0 || bytes > 0;
             folders[node].IsListed = true;
 
             // Credit only the files read in this directory. Settling a subtree never adds those bytes again.
@@ -623,27 +828,29 @@ public sealed class ParallelFolderWalker
         }
 
         public LiveFolderView Capture(string path, IReadOnlyList<string> previewNames, IReadOnlySet<string> expanded,
-            IReadOnlyDictionary<string, long> quickSizes, int limit)
+            IReadOnlyDictionary<string, long> quickSizes, int limit, bool includeSystemFolders = true)
         {
             lock (_sync)
             {
                 var parent = FindNode(path);
                 var rows = new List<LiveFolderRow>(previewNames.Count);
                 var rootListed = parent >= 0 && _folders[parent].IsListed;
+                bool? hasMore = null;
                 if (rootListed)
                 {
-                    AddChildren(_folders[parent], path, 0);
+                    hasMore = AddChildren(_folders[parent], path, 0) > limit;
                 }
                 else
                 {
-                    foreach (var name in previewNames.OrderByDescending(name => PreviewSize(path, name)))
+                    foreach (var name in previewNames
+                        .Where(name => includeSystemFolders || !SystemPathFilter.IsSystemFolder(Path.Join(path, name)))
+                        .OrderByDescending(name => PreviewSize(path, name)))
                     {
                         AddRow(-1, name, path, 0);
                     }
                 }
 
-                return new LiveFolderView(parent < 0 ? 0 : _folders[parent].ScannedBytes, rows,
-                    rootListed ? _folders[parent].ChildCount > limit : null);
+                return new LiveFolderView(parent < 0 ? 0 : _folders[parent].ScannedBytes, rows, hasMore);
 
                 long PreviewSize(string parentPath, string name) =>
                     quickSizes.Count > 0 && quickSizes.TryGetValue(Path.Join(parentPath, name), out var bytes) ? bytes : -1;
@@ -661,21 +868,25 @@ public sealed class ParallelFolderWalker
                     return folder.ScannedBytes > 0 || (settled && !folder.Incomplete) ? folder.ScannedBytes : -1;
                 }
 
-                void AddChildren(FolderState parentFolder, string parentPath, int depth)
+                int AddChildren(FolderState parentFolder, string parentPath, int depth)
                 {
-                    var children = Enumerable.Range(parentFolder.FirstChild, parentFolder.ChildCount);
-                    foreach (var child in children.OrderByDescending(child => SortSize(child, parentPath, depth))
+                    var visibleChildren = Enumerable.Range(parentFolder.FirstChild, parentFolder.ChildCount)
+                        .Where(child => includeSystemFolders || !SystemPathFilter.IsSystemFolder(Path.Join(parentPath, _builder.GetName(child))))
+                        .ToList();
+                    foreach (var child in visibleChildren.OrderByDescending(child => SortSize(child, parentPath, depth))
                                  .ThenBy(_builder.GetName, StringComparer.OrdinalIgnoreCase).Take(limit))
                     {
                         AddRow(child, _builder.GetName(child), parentPath, depth);
                     }
+
+                    return visibleChildren.Count;
                 }
 
                 void AddRow(int node, string name, string parentPath, int depth)
                 {
                     var fullPath = Path.Join(parentPath, name);
                     var folder = node < 0 ? default : _folders[node];
-                    var canExpand = !folder.IsListed || folder.ChildCount > 0;
+                    var canExpand = !folder.IsListed || folder.ChildCount > 0 || folder.HasDirectFiles;
                     var isExpanded = canExpand && expanded.Contains(fullPath);
                     var settled = folder.IsListed && folder.RemainingChildren == 0;
                     rows.Add(new LiveFolderRow(name, fullPath, depth, folder.ScannedBytes, settled,
@@ -737,6 +948,7 @@ public sealed class ParallelFolderWalker
             public int ChildCount;
             public int RemainingChildren;
             public long ScannedBytes;
+            public bool HasDirectFiles;
             public bool IsListed;
             public bool Incomplete;
         }

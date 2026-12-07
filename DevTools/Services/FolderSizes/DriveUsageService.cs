@@ -11,6 +11,47 @@ public sealed record DriveDescriptor(string RootPath, string Label, string FileS
     internal string? DriveLetterRoot { get; init; }
     internal string DisplayRoot => DriveLetterRoot ?? RootPath;
 
+    /// <summary>
+    /// True for unmounted disk partitions with no drive letter (for example EFI SYSTEM or OEM recovery partitions).
+    /// </summary>
+    internal bool IsHiddenSystemPartition =>
+        !HasDriveLetter &&
+        string.IsNullOrWhiteSpace(DriveLetterRoot) &&
+        WindowsVolumePaths.GetVolumeGuid(RootPath).HasValue;
+
+    /// <summary>
+    /// Human-readable label for UI surfaces (buttons, status lines, and section headers).
+    /// </summary>
+    internal string FriendlyLabel
+    {
+        get
+        {
+            if (!IsHiddenSystemPartition)
+            {
+                return string.IsNullOrWhiteSpace(Label)
+                    ? DisplayRoot
+                    : $"{DisplayRoot} ({Label})";
+            }
+
+            var sizeSuffix = Space is { TotalBytes: > 0 } space
+                ? $"{ByteFormatter.Format(space.TotalBytes)}, hidden partition"
+                : "hidden partition";
+            if (!string.IsNullOrWhiteSpace(Label))
+            {
+                return $"{Label} ({sizeSuffix})";
+            }
+
+            if (!string.IsNullOrWhiteSpace(FileSystem))
+            {
+                return $"Hidden partition ({FileSystem}, {sizeSuffix})";
+            }
+
+            return WindowsVolumePaths.GetVolumeGuid(RootPath) is { } id
+                ? $"Hidden partition ({id.ToString("N")[..8]})"
+                : DisplayRoot;
+        }
+    }
+
     internal static DriveDescriptor FromDriveLetter(string rootPath, DriveType type, string? volumeName,
         string label, string fileSystem, VolumeSpace? space)
     {

@@ -395,6 +395,15 @@ public sealed partial class MainViewModel
 
         RaisePropertyChanged(nameof(VisibleProjectsText));
         RaiseProjectsSelectionProperties();
+        if (SelectedProject is not null)
+        {
+            var selectedRoot = SelectedProject.RootPath;
+            SelectedProject = _allProjects.FirstOrDefault(
+                item => string.Equals(item.RootPath, selectedRoot, StringComparison.OrdinalIgnoreCase));
+        }
+
+        RaisePropertyChanged(nameof(ProjectsContextSummaryText));
+        RaisePropertyChanged(nameof(SelectedProjectArtifactsDetailText));
     }
 
     private void UpdateProjectsHeadline()
@@ -405,6 +414,7 @@ public sealed partial class MainViewModel
             ? $"No cleanable project folders found under {_projectsScanRoot}."
             : $"{_allProjects.Count} project(s) have {CleanupRules.FormatBytes(buildBytes)} of safe build outputs (bin/obj/target/.next/dist) and {CleanupRules.FormatBytes(depBytes)} of dependencies (node_modules/.venv/packages).";
         RaisePropertyChanged(nameof(ProjectsHeadline));
+        RaisePropertyChanged(nameof(ProjectsContextSummaryText));
     }
 
     private void SetProjectsStatus(string status)

@@ -116,18 +116,25 @@ public sealed partial class MainViewModel
     }
 
     /// <summary>Title of the shared right-hand panel, which follows whichever tab is active.</summary>
-    public string ContextPaneTitle => _activeTab == MainContentTab.KillProcesses
-        ? SelectedActivity?.Kind ?? (HasSelectedProcess ? "Process details" : "Process overview")
-        : WorkspaceContext.For(_activeTab).Title;
+    public string ContextPaneTitle => _activeTab switch
+    {
+        MainContentTab.KillProcesses => SelectedActivity?.Kind ?? (HasSelectedProcess ? "Process details" : "Process overview"),
+        MainContentTab.DiskUsage => SelectedStorageItem?.Kind ?? "Storage Context",
+        MainContentTab.OpenWork => HasSelectedOpenPullRequest ? "Selected Pull Request" : "Open Work",
+        MainContentTab.Worktrees => HasSelectedWorktree ? "Selected Worktree" : "Worktree Details",
+        MainContentTab.Projects => HasSelectedProject ? "Selected Project" : "Project Cleaner",
+        _ => WorkspaceContext.For(_activeTab).Title
+    };
 
     public string ContextPaneSubtitle => _activeTab switch
     {
         MainContentTab.Resources => ResourceCountsText,
         MainContentTab.WorkflowExplorer => SelectedRun?.Repository.FullName ?? "Select a workflow run to see its details.",
         MainContentTab.KillProcesses => SelectedActivity?.Subtitle ?? SelectedProcess?.Note ?? "Select a thread, tab or process to see its details.",
-        MainContentTab.OpenWork => OpenWorkStatusText,
-        MainContentTab.Worktrees => WorktreeStatusText,
-        MainContentTab.Projects => ProjectsStatusText,
+        MainContentTab.DiskUsage => SelectedStorageItem?.Path ?? StorageContextActiveFolderText,
+        MainContentTab.OpenWork => SelectedOpenPullRequest?.Reference ?? OpenWorkStatusText,
+        MainContentTab.Worktrees => SelectedWorktree?.BranchDisplay ?? WorktreeStatusText,
+        MainContentTab.Projects => SelectedProject?.Name ?? ProjectsStatusText,
         _ => "Disk usage and scan information for this machine."
     };
 

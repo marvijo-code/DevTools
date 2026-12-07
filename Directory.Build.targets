@@ -1,5 +1,5 @@
 <Project>
-  <Target Name="CopyAppOutputToRootBin" AfterTargets="Build">
+  <Target Name="CopyAppOutputToRootBin" AfterTargets="Build" Condition="'$(MSBuildProjectName)' == 'DevTools'">
     <PropertyGroup>
       <RootBinDir>$(MSBuildThisFileDirectory)bin\</RootBinDir>
     </PropertyGroup>

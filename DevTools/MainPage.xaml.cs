@@ -23,6 +23,8 @@ public sealed partial class MainPage : Page
     private CancellationTokenSource? _selectionCts;
     private bool _isConfirmationDialogOpen;
     private bool _startupRenderRecorded;
+    private double _dragStartLeftWidth;
+    private double _dragStartRightWidth;
 
     public MainViewModel ViewModel { get; } = new((Application.Current as App)?.TakeStartupSettingsRead());
 
@@ -32,6 +34,8 @@ public sealed partial class MainPage : Page
         DataContext = ViewModel;
         _windowZoomController = new WindowZoomController(RootLayoutGrid);
         RegisterZoomKeyboardAccelerators();
+        InitializePanelSplitters();
+        ApplyPanelWidths(0);
 
         ApplyActivePaneState();
         RootLayoutGrid.KeyDown += RootLayoutGrid_KeyDown;
@@ -1066,6 +1070,8 @@ public sealed partial class MainPage : Page
             return;
         }
 
+        ViewModel.SelectStorageEntry(entry);
+
         if (!entry.IsExpanded && entry.CanExpand && !entry.HasLoadedChildren)
         {
             await ViewModel.EnsureDiskUsageChildrenLoadedAsync(entry, CancellationToken.None);
@@ -1610,6 +1616,9 @@ public sealed partial class MainPage : Page
         SetDeferredPaneVisibility(DetailsScroll, nameof(DetailsScroll), isWorkflowVisible);
         SetDeferredPaneVisibility(ProcessDetailsScroll, nameof(ProcessDetailsScroll), isKillVisible);
         SetDeferredPaneVisibility(StorageOverviewScroll, nameof(StorageOverviewScroll), isDiskVisible);
+        SetDeferredPaneVisibility(OpenWorkDetailsScroll, nameof(OpenWorkDetailsScroll), isOpenWorkVisible);
+        SetDeferredPaneVisibility(WorktreesDetailsScroll, nameof(WorktreesDetailsScroll), isWorktreesVisible);
+        SetDeferredPaneVisibility(ProjectsDetailsScroll, nameof(ProjectsDetailsScroll), isProjectsVisible);
         SetDeferredPaneVisibility(SystemOverviewScroll, nameof(SystemOverviewScroll), isResourcesVisible);
         if (isKillVisible)
         {
@@ -1655,6 +1664,209 @@ public sealed partial class MainPage : Page
         {
             pane.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         }
+    }
+
+    private void InitializePanelSplitters()
+    {
+        LeftPanelSplitter.DragStarted += (_, _) =>
+        {
+            _dragStartLeftWidth = LeftNavColumn.Width.Value;
+        };
+        LeftPanelSplitter.DragDelta += (_, deltaX) =>
+        {
+            var nextLeft = PanelLayoutCalculator.ApplyLeftSplitterDelta(
+                WorkspaceContentGrid.ActualWidth,
+                _dragStartLeftWidth,
+                DetailsColumn.Width.Value,
+                deltaX);
+            LeftNavColumn.Width = new GridLength(nextLeft, GridUnitType.Pixel);
+            ViewModel.UpdatePanelWidths(nextLeft, DetailsColumn.Width.Value, persist: false);
+        };
+        LeftPanelSplitter.DragCompleted += (_, _) =>
+        {
+            ViewModel.UpdatePanelWidths(LeftNavColumn.Width.Value, DetailsColumn.Width.Value, persist: true);
+        };
+        LeftPanelSplitter.ResetRequested += (_, _) =>
+        {
+            ViewModel.UpdatePanelWidths(PanelLayoutCalculator.DefaultLeftPanelWidth, ViewModel.RightPanelWidth, persist: true);
+            ApplyPanelWidths(WorkspaceContentGrid.ActualWidth);
+        };
+
+        RightPanelSplitter.DragStarted += (_, _) =>
+        {
+            _dragStartRightWidth = DetailsColumn.Width.Value;
+        };
+        RightPanelSplitter.DragDelta += (_, deltaX) =>
+        {
+            var nextRight = PanelLayoutCalculator.ApplyRightSplitterDelta(
+                WorkspaceContentGrid.ActualWidth,
+                LeftNavColumn.Width.Value,
+                _dragStartRightWidth,
+                deltaX);
+            DetailsColumn.Width = new GridLength(nextRight, GridUnitType.Pixel);
+            ViewModel.UpdatePanelWidths(LeftNavColumn.Width.Value, nextRight, persist: false);
+        };
+        RightPanelSplitter.DragCompleted += (_, _) =>
+        {
+            ViewModel.UpdatePanelWidths(LeftNavColumn.Width.Value, DetailsColumn.Width.Value, persist: true);
+        };
+        RightPanelSplitter.ResetRequested += (_, _) =>
+        {
+            ViewModel.UpdatePanelWidths(ViewModel.LeftPanelWidth, PanelLayoutCalculator.DefaultRightPanelWidth, persist: true);
+            ApplyPanelWidths(WorkspaceContentGrid.ActualWidth);
+        };
+    }
+
+    private void WorkspaceContentGrid_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        ApplyPanelWidths(e.NewSize.Width);
+    }
+
+    private void ApplyPanelWidths(double availableWidth)
+    {
+        var resolved = PanelLayoutCalculator.ResolveWidths(
+            availableWidth,
+            ViewModel.LeftPanelWidth,
+            ViewModel.RightPanelWidth);
+        LeftNavColumn.Width = new GridLength(resolved.LeftWidth, GridUnitType.Pixel);
+        DetailsColumn.Width = new GridLength(resolved.RightWidth, GridUnitType.Pixel);
+    }
+
+    private void SelectFolderBrowserRow_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: FolderBrowserRow row } container)
+        {
+            return;
+        }
+
+        if (IsInsideInteractiveButton(e.OriginalSource as DependencyObject, container))
+        {
+            return;
+        }
+
+        ViewModel.SelectStorageFolderRow(row);
+        if (row.CanExpand)
+        {
+            ViewModel.ToggleFolderRow(row.Path);
+        }
+    }
+
+    private static bool IsInsideInteractiveButton(DependencyObject? source, DependencyObject stopAt)
+    {
+        var current = source;
+        while (current is not null && !ReferenceEquals(current, stopAt))
+        {
+            if (current is Microsoft.UI.Xaml.Controls.Primitives.ButtonBase)
+            {
+                return true;
+            }
+
+            current = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(current);
+        }
+
+        return false;
+    }
+
+    private async void DeleteFolderBrowserFile_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: FolderBrowserRow row } || !row.CanDeleteFile)
+        {
+            return;
+        }
+
+        await ConfirmAndDeleteStorageFileAsync(row.Path, row.SizeText);
+    }
+
+    private async void DeleteSelectedStorageFile_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: StorageContextSelection selection } || !selection.CanDeleteFile)
+        {
+            return;
+        }
+
+        await ConfirmAndDeleteStorageFileAsync(selection.Path, selection.SizeText);
+    }
+
+    private async Task ConfirmAndDeleteStorageFileAsync(string path, string? sizeText)
+    {
+        var sizeLine = string.IsNullOrWhiteSpace(sizeText) ? string.Empty : $"\n\nSize: {sizeText}";
+        var dialog = new ContentDialog
+        {
+            Title = "Delete File?",
+            Content = $"Permanently delete this file?\n\n{path}{sizeLine}",
+            PrimaryButtonText = "Delete",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot
+        };
+
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        {
+            return;
+        }
+
+        await ViewModel.DeleteStorageFileAsync(path, CancellationToken.None);
+    }
+
+    private void SelectDiskUsageEntry_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: DiskUsageEntry entry })
+        {
+            ViewModel.SelectStorageEntry(entry);
+        }
+    }
+
+    private void SelectBiggestFile_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: BiggestFileEntry file })
+        {
+            ViewModel.SelectBiggestFile(file);
+        }
+    }
+
+    private void BrowseSelectedStorage_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string path } && !string.IsNullOrWhiteSpace(path))
+        {
+            _ = ViewModel.BrowseFolderAsync(path);
+        }
+    }
+
+    private void SelectOpenPullRequest_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: OpenPullRequestItem item })
+        {
+            ViewModel.SelectOpenPullRequest(item);
+        }
+    }
+
+    private void SelectWorktree_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: WorktreeItem item })
+        {
+            ViewModel.SelectWorktree(item);
+        }
+    }
+
+    private void SelectProject_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ProjectCleanItem item })
+        {
+            ViewModel.SelectProject(item);
+        }
+    }
+
+    private void CopyText_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: string text } || string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        var package = new DataPackage();
+        package.SetText(text);
+        Clipboard.SetContent(package);
+        ViewModel.StatusMessage = $"Copied: {text}";
     }
 
     private static void ApplyTabButtonState(Button button, bool isActive)

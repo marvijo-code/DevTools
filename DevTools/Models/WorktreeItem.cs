@@ -35,6 +35,7 @@ public sealed class WorktreeItem : ObservableObject
     private DateTimeOffset? _lastCommitAt;
     private BranchPullRequest? _pullRequest;
     private bool _isAnalyzing = true;
+    private bool _isMeasuringSize;
     private bool _isRemoving;
     private bool _isSelected;
     private bool _isHeadOnAnyBranch = true;
@@ -71,6 +72,8 @@ public sealed class WorktreeItem : ObservableObject
     public int? DirtyCount => _dirtyCount;
 
     public bool IsAnalyzing => _isAnalyzing;
+
+    public bool IsMeasuringSize => _isMeasuringSize;
 
     public bool IsRemoving => _isRemoving;
 
@@ -141,7 +144,7 @@ public sealed class WorktreeItem : ObservableObject
 
     public string SizeDisplay =>
         IsMissing ? "0 B" :
-        _sizeBytes is null ? (_isAnalyzing ? "Measuring..." : "Unknown") :
+        _sizeBytes is null ? (_isAnalyzing || _isMeasuringSize ? "Measuring..." : "Unknown") :
         FormatBytes(_sizeBytes.Value);
 
     public string StateBadgeText =>
@@ -238,9 +241,19 @@ public sealed class WorktreeItem : ObservableObject
         RaiseAll();
     }
 
+    public void SetMeasuringSize(bool isMeasuring)
+    {
+        if (SetProperty(ref _isMeasuringSize, isMeasuring))
+        {
+            RaisePropertyChanged(nameof(SizeDisplay));
+        }
+    }
+
     public void ApplySize(long? sizeBytes)
     {
         _sizeBytes = sizeBytes;
+        _isMeasuringSize = false;
+        RaisePropertyChanged(nameof(IsMeasuringSize));
         RaisePropertyChanged(nameof(SizeBytes));
         RaisePropertyChanged(nameof(SizeDisplay));
     }

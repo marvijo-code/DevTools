@@ -28,6 +28,12 @@ internal sealed class AppSettings
     /// <summary>Read by Start-DevTools.ps1: start DevTools with administrator rights.</summary>
     public bool RunAsAdministrator { get; set; } = true;
 
+    public double? LeftPanelWidth { get; set; }
+
+    public double? RightPanelWidth { get; set; }
+
+    public List<FolderAccessRecord>? RecentAccessedFolders { get; set; }
+
     internal static AppSettings? Read(string path)
     {
         if (!File.Exists(path))
@@ -50,6 +56,15 @@ internal sealed class AppSettings
 
         return JsonSerializer.Deserialize(json, AppSettingsJsonContext.Default.AppSettings);
     }
+}
+
+public sealed class FolderAccessRecord
+{
+    public string Path { get; set; } = string.Empty;
+
+    public int AccessCount { get; set; } = 1;
+
+    public DateTimeOffset LastAccessedUtc { get; set; }
 }
 
 [JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true, WriteIndented = true)]

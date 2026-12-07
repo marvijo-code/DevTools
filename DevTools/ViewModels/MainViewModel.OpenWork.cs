@@ -156,6 +156,18 @@ public sealed partial class MainViewModel
 
     private void RaiseOpenWorkProperties()
     {
+        if (SelectedOpenPullRequest is not null)
+        {
+            var selectedUrl = SelectedOpenPullRequest.HtmlUrl;
+            SelectedOpenPullRequest = OpenPullRequests.FirstOrDefault(
+                item => string.Equals(item.HtmlUrl, selectedUrl, StringComparison.OrdinalIgnoreCase));
+        }
+
         RaisePropertyChanged(nameof(HasOpenWorkSnapshot));
+        RaisePropertyChanged(nameof(OpenWorkBreakdownText));
+        if (_activeTab == MainContentTab.OpenWork)
+        {
+            RaisePropertyChanged(nameof(ContextPaneSubtitle));
+        }
     }
 }

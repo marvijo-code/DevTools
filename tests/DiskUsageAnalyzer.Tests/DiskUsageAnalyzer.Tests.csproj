@@ -63,6 +63,8 @@
     <Compile Include="..\..\DevTools\Services\FolderSizes\NtfsUsnJournal.cs" Link="Services\FolderSizes\NtfsUsnJournal.cs" />
     <Compile Include="..\..\DevTools\Services\Native\NativeFastEngine.cs" Link="Services\Native\NativeFastEngine.cs" />
     <Compile Include="..\..\DevTools\Services\FastPathDeleter.cs" Link="Services\FastPathDeleter.cs" />
+    <Compile Include="..\..\DevTools\Services\PathDeletionService.cs" Link="Services\PathDeletionService.cs" />
+    <Compile Include="..\..\DevTools\Services\WslDiskService.cs" Link="Services\WslDiskService.cs" />
     <Compile Include="..\..\DevTools\Services\FolderSizes\FolderFileListing.cs" Link="Services\FolderSizes\FolderFileListing.cs" />
     <Compile Include="..\..\DevTools\Services\FolderSizes\DirectoryAllocationReader.cs" Link="Services\FolderSizes\DirectoryAllocationReader.cs" />
     <Compile Include="..\..\DevTools\Services\Resources\NativeResourceApi.cs" Link="Services\Resources\NativeResourceApi.cs" />

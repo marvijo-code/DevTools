@@ -142,7 +142,8 @@ public sealed partial class MainViewModel
             CanOpenInExplorer = existsDir || existsFile,
             CanBrowseHere = existsDir,
             CanClearFolder = entry.CanClear,
-            CanDeleteFile = existsFile
+            CanDeleteFile = existsFile,
+            CanDeletePath = (existsFile || existsDir) && DiskUsageEntry.IsDeletablePath(path)
         };
     }
 
@@ -180,7 +181,8 @@ public sealed partial class MainViewModel
             CanOpenInExplorer = existsDir || existsFile,
             CanBrowseHere = existsDir,
             CanClearFolder = existsDir && DiskUsageEntry.IsClearableDirectory(path),
-            CanDeleteFile = existsFile
+            CanDeleteFile = existsFile,
+            CanDeletePath = (existsFile || existsDir) && DiskUsageEntry.IsDeletablePath(path)
         };
     }
 
@@ -204,7 +206,8 @@ public sealed partial class MainViewModel
             CanOpenInExplorer = exists || Directory.Exists(file.DirectoryPath),
             CanBrowseHere = Directory.Exists(file.DirectoryPath),
             CanClearFolder = false,
-            CanDeleteFile = exists
+            CanDeleteFile = exists,
+            CanDeletePath = exists
         };
     }
 
@@ -248,7 +251,8 @@ public sealed partial class MainViewModel
             CanOpenInExplorer = existsDir || existsFile,
             CanBrowseHere = existsDir,
             CanClearFolder = existsDir && DiskUsageEntry.IsClearableDirectory(path),
-            CanDeleteFile = existsFile
+            CanDeleteFile = existsFile,
+            CanDeletePath = (existsFile || existsDir) && DiskUsageEntry.IsDeletablePath(path)
         };
         RaisePropertyChanged(nameof(StorageContextActiveFolderText));
     }

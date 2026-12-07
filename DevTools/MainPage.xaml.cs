@@ -1767,45 +1767,144 @@ public sealed partial class MainPage : Page
         return false;
     }
 
-    private async void DeleteFolderBrowserFile_Click(object sender, RoutedEventArgs e)
+    private async void DeleteFolderBrowserPath_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { Tag: FolderBrowserRow row } || !row.CanDeleteFile)
+        if (sender is not FrameworkElement { Tag: FolderBrowserRow row } || !row.CanDelete)
         {
             return;
         }
 
-        await ConfirmAndDeleteStorageFileAsync(row.Path, row.SizeText);
+        await ConfirmAndDeleteStoragePathAsync(row.Path, row.SizeText);
     }
 
-    private async void DeleteSelectedStorageFile_Click(object sender, RoutedEventArgs e)
+    private async void DeleteSelectedStoragePath_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { Tag: StorageContextSelection selection } || !selection.CanDeleteFile)
+        if (sender is not FrameworkElement { Tag: StorageContextSelection selection } || !selection.CanDeletePath)
         {
             return;
         }
 
-        await ConfirmAndDeleteStorageFileAsync(selection.Path, selection.SizeText);
+        await ConfirmAndDeleteStoragePathAsync(selection.Path, selection.SizeText);
     }
 
-    private async Task ConfirmAndDeleteStorageFileAsync(string path, string? sizeText)
+    private async void DeletePath_Click(object sender, RoutedEventArgs e)
     {
-        var sizeLine = string.IsNullOrWhiteSpace(sizeText) ? string.Empty : $"\n\nSize: {sizeText}";
+        if (sender is not FrameworkElement element || element.Tag is not string rawPath || string.IsNullOrWhiteSpace(rawPath))
+        {
+            return;
+        }
+
+        await ConfirmAndDeleteStoragePathAsync(rawPath, sizeText: null);
+    }
+
+    private async Task ConfirmAndDeleteStoragePathAsync(string rawPath, string? sizeText)
+    {
+        var targetPath = rawPath.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(targetPath) || (!Directory.Exists(targetPath) && !File.Exists(targetPath)))
+        {
+            ViewModel.StatusMessage = $"Nothing to delete at {rawPath}; it no longer exists.";
+            return;
+        }
+
+        var isDirectory = Directory.Exists(targetPath);
+        var kind = isDirectory ? "folder" : "file";
+
+        if (PathDeletionService.Classify(targetPath) == DeleteRisk.Protected)
+        {
+            await DeleteProtectedPathAsync(targetPath, kind, emptyOnly: false);
+            return;
+        }
+
+        var sizeLine = string.IsNullOrWhiteSpace(sizeText) || sizeText == "-" ? string.Empty : $"\n\nSize: {sizeText}";
+        var result = await ShowConfirmationDialogAsync(() => new ContentDialog
+        {
+            Title = $"Delete this {kind}?",
+            Content = $"{targetPath}{sizeLine}\n\nIt moves to the Recycle Bin, so it can still be restored.",
+            PrimaryButtonText = "Delete",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot
+        });
+
+        if (result != ContentDialogResult.Primary)
+        {
+            return;
+        }
+
+        await ViewModel.DeleteStoragePathAsync(targetPath, allowProtected: false, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// A system file or folder is never deleted or emptied on one click. It needs the app to run as administrator
+    /// and an explicit typed DELETE confirmation in the dialog.
+    /// </summary>
+    private async Task DeleteProtectedPathAsync(string targetPath, string kind, bool emptyOnly)
+    {
+        var verb = emptyOnly ? "empty" : "delete";
+        var actionTitle = emptyOnly ? $"Empty this system {kind}?" : $"Delete this system {kind}?";
+        var primaryText = emptyOnly ? "Empty permanently" : "Delete permanently";
+
+        if (!PathDeletionService.IsElevated)
+        {
+            await ShowConfirmationDialogAsync(() => new ContentDialog
+            {
+                Title = "Administrator rights required",
+                Content = $"{targetPath} is a protected system {kind}. DevTools will not {verb} it without administrator rights.\n\n" +
+                          "Close DevTools and open it from the administrator shortcut, then try again.",
+                PrimaryButtonText = "OK",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = XamlRoot
+            });
+            return;
+        }
+
+        var confirmationBox = new TextBox { PlaceholderText = "Type DELETE" };
         var dialog = new ContentDialog
         {
-            Title = "Delete File?",
-            Content = $"Permanently delete this file?\n\n{path}{sizeLine}",
-            PrimaryButtonText = "Delete",
+            Title = actionTitle,
+            Content = new StackPanel
+            {
+                Spacing = 10,
+                Children =
+                {
+                    new TextBlock
+                    {
+                        Text = $"{targetPath}\n\nThis is a protected system location. Changes are permanent, not moved to the " +
+                               "Recycle Bin, and Windows may stop working correctly.\n\nType DELETE to allow it.",
+                        TextWrapping = TextWrapping.Wrap
+                    },
+                    confirmationBox
+                }
+            },
+            PrimaryButtonText = primaryText,
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = XamlRoot
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            if (!string.Equals(confirmationBox.Text.Trim(), "DELETE", StringComparison.Ordinal))
+            {
+                args.Cancel = true;
+                confirmationBox.Header = "Type DELETE exactly to allow this.";
+            }
+        };
+
+        var result = await ShowConfirmationDialogAsync(() => dialog);
+        if (result != ContentDialogResult.Primary)
         {
             return;
         }
 
-        await ViewModel.DeleteStorageFileAsync(path, CancellationToken.None);
+        if (emptyOnly)
+        {
+            await ViewModel.EmptyStorageFolderAsync(targetPath, allowProtected: true, CancellationToken.None);
+        }
+        else
+        {
+            await ViewModel.DeleteStoragePathAsync(targetPath, allowProtected: true, CancellationToken.None);
+        }
     }
 
     private void SelectDiskUsageEntry_Tapped(object sender, TappedRoutedEventArgs e)
@@ -1957,40 +2056,34 @@ public sealed partial class MainPage : Page
 
         if (!DiskUsageEntry.IsClearableDirectory(targetPath))
         {
-            ViewModel.StatusMessage = $"Cleanup is disabled for {targetPath}.";
+            ViewModel.StatusMessage = $"Empty Folder is disabled for {targetPath}.";
             return;
         }
 
-        var dialog = new ContentDialog
+        if (PathDeletionService.Classify(targetPath) == DeleteRisk.Protected)
         {
-            Title = "Clear Folder Contents?",
-            Content = $"Delete everything inside this folder and keep the folder itself?\n\n{targetPath}",
-            PrimaryButtonText = "Clear Folder",
+            await DeleteProtectedPathAsync(targetPath, "folder", emptyOnly: true);
+            return;
+        }
+
+        var result = await ShowConfirmationDialogAsync(() => new ContentDialog
+        {
+            Title = "Empty Folder Contents?",
+            Content = $"Permanently delete everything inside this folder and keep the folder itself?\n\n{targetPath}",
+            PrimaryButtonText = "Empty Folder",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = XamlRoot
-        };
-
-        var result = await dialog.ShowAsync();
+        });
         if (result != ContentDialogResult.Primary)
         {
             return;
         }
 
-        try
+        var (outcome, _) = await ViewModel.EmptyStorageFolderAsync(targetPath, allowProtected: false, CancellationToken.None);
+        if (outcome == DeleteOutcome.Deleted && ViewModel.IsDiskUsageVisible)
         {
-            await Task.Run(() => ClearDirectoryContents(targetPath));
-            ViewModel.StatusMessage = $"Cleared folder contents: {targetPath}";
-
-            if (ViewModel.IsDiskUsageVisible)
-            {
-                await ViewModel.RefreshDiskUsageAsync(CancellationToken.None);
-            }
-        }
-        catch (Exception ex)
-        {
-            AppLog.Error($"ClearFolder_Click failed for {targetPath}.", ex);
-            ViewModel.StatusMessage = ex.Message;
+            await ViewModel.RefreshDiskUsageAsync(CancellationToken.None);
         }
     }
 
@@ -2008,14 +2101,5 @@ public sealed partial class MainPage : Page
         }
 
         return null;
-    }
-
-    private static void ClearDirectoryContents(string directoryPath)
-    {
-        var outcome = FastPathDeleter.Delete(directoryPath, keepRoot: true);
-        if (outcome.Skipped > 0 && Directory.EnumerateFileSystemEntries(directoryPath).Any())
-        {
-            throw new IOException($"Cleared {outcome.FilesDeleted:N0} file(s), but {outcome.Skipped:N0} locked item(s) could not be removed.");
-        }
     }
 }

@@ -43,6 +43,8 @@ public sealed class FolderBrowserRow
         IsExpanded = isExpanded;
         IsFile = isFile;
         CanDeleteFile = isFile && canDeleteFile;
+        CanDelete = CanDeleteFile || (!isFile && canOpen && Models.DiskUsageEntry.IsDeletablePath(path));
+        CanEmptyFolder = !isFile && canOpen && Models.DiskUsageEntry.IsClearableDirectory(path);
         ExpandGlyph = canExpand ? (isExpanded ? "" : "") : string.Empty;
     }
 
@@ -80,6 +82,10 @@ public sealed class FolderBrowserRow
 
     public bool CanDeleteFile { get; }
 
+    public bool CanDelete { get; }
+
+    public bool CanEmptyFolder { get; }
+
     /// <summary>Segoe Fluent chevron: down when expanded, right when collapsed, empty when not expandable.</summary>
     public string ExpandGlyph { get; }
 
@@ -103,10 +109,19 @@ public sealed class FolderBrowserRow
         ? Microsoft.UI.Xaml.Visibility.Visible
         : Microsoft.UI.Xaml.Visibility.Collapsed;
 
+    public Microsoft.UI.Xaml.Visibility DeleteVisibility => CanDelete
+        ? Microsoft.UI.Xaml.Visibility.Visible
+        : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+    public Microsoft.UI.Xaml.Visibility EmptyFolderVisibility => CanEmptyFolder
+        ? Microsoft.UI.Xaml.Visibility.Visible
+        : Microsoft.UI.Xaml.Visibility.Collapsed;
+
     internal bool HasSamePresentation(FolderBrowserRow other) =>
         SizeBytes == other.SizeBytes && ScannedBytes == other.ScannedBytes && SharePercent == other.SharePercent && Depth == other.Depth &&
         CanOpen == other.CanOpen && CanExpand == other.CanExpand && IsExpanded == other.IsExpanded &&
-        IsFile == other.IsFile && CanDeleteFile == other.CanDeleteFile && Name == other.Name && Path == other.Path &&
+        IsFile == other.IsFile && CanDeleteFile == other.CanDeleteFile && CanDelete == other.CanDelete &&
+        CanEmptyFolder == other.CanEmptyFolder && Name == other.Name && Path == other.Path &&
         SizeText == other.SizeText && DetailText == other.DetailText;
 }
 
@@ -651,6 +666,11 @@ public sealed partial class MainViewModel
                     AppendPreviewFilesForFolder(closing.Path, closing.Depth + 1, rows, pendingFileFolders, showLoadingPlaceholder: true);
                 }
 
+                if (IsDeletedFolderBrowserPath(folder.Path))
+                {
+                    continue;
+                }
+
                 var row = CreatePreviewFolderRow(folder.Name, folder.Path, folder);
                 rows.Add(row);
                 if (row.IsExpanded)
@@ -671,7 +691,7 @@ public sealed partial class MainViewModel
             foreach (var name in preview.FolderNames)
             {
                 var childPath = Path.Join(_folderBrowserPath, name);
-                if (!includeSystem && SystemPathFilter.IsSystemFolder(childPath))
+                if (IsDeletedFolderBrowserPath(childPath) || (!includeSystem && SystemPathFilter.IsSystemFolder(childPath)))
                 {
                     continue;
                 }
@@ -1156,7 +1176,7 @@ public sealed partial class MainViewModel
             var size = showAllocation ? tree.GetAllocatedBytes(child)!.Value : tree.GetTotalBytes(child);
             var name = tree.GetName(child);
             var childPath = Path.Join(folderPath, name);
-            if (!FolderBrowserShowSystemFiles && SystemPathFilter.IsSystemFolder(childPath))
+            if (IsDeletedFolderBrowserPath(childPath) || (!FolderBrowserShowSystemFiles && SystemPathFilter.IsSystemFolder(childPath)))
             {
                 continue;
             }
@@ -1335,8 +1355,85 @@ public sealed partial class MainViewModel
         return false;
     }
 
+    private bool IsDeletedFolderBrowserPath(string path)
+    {
+        if (_folderBrowserDeletedFiles.Count == 0 || string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        var normalized = Path.TrimEndingDirectorySeparator(path);
+        if (_folderBrowserDeletedFiles.Contains(normalized) || _folderBrowserDeletedFiles.Contains(path))
+        {
+            return true;
+        }
+
+        foreach (var deleted in _folderBrowserDeletedFiles)
+        {
+            var deletedNorm = Path.TrimEndingDirectorySeparator(deleted);
+            if (normalized.StartsWith(deletedNorm + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>
-    /// Permanently deletes a single file shown in the Folder Browser or Storage Context pane,
+    /// Deletes a file or folder through PathDeletionService (Recycle Bin for user paths, permanent fast delete
+    /// for protected paths after administrator + typed DELETE confirmation), then updates the live Folder Browser view.
+    /// </summary>
+    public async Task<(DeleteOutcome Outcome, string Message)> DeleteStoragePathAsync(
+        string? path,
+        bool allowProtected,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return (DeleteOutcome.Failed, "No path provided.");
+        }
+
+        var (outcome, message) = await PathDeletionService.DeleteAsync(path, allowProtected, cancellationToken);
+        AppLog.Info($"Delete storage path '{path}': {outcome}. {message}");
+        StatusMessage = message;
+
+        if (outcome is DeleteOutcome.Deleted or DeleteOutcome.MovedToRecycleBin)
+        {
+            MarkStoragePathDeleted(path);
+        }
+
+        return (outcome, message);
+    }
+
+    /// <summary>
+    /// Empties all contents inside a folder while keeping the folder itself, guarded by PathDeletionService,
+    /// then refreshes the live Folder Browser view.
+    /// </summary>
+    public async Task<(DeleteOutcome Outcome, string Message)> EmptyStorageFolderAsync(
+        string? path,
+        bool allowProtected,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return (DeleteOutcome.Failed, "No folder path provided.");
+        }
+
+        var (outcome, message) = await PathDeletionService.EmptyFolderAsync(path, allowProtected, cancellationToken);
+        AppLog.Info($"Empty storage folder '{path}': {outcome}. {message}");
+        StatusMessage = message;
+
+        if (outcome == DeleteOutcome.Deleted)
+        {
+            MarkStorageFolderEmptied(path);
+        }
+
+        return (outcome, message);
+    }
+
+    /// <summary>
+    /// Deletes a single file shown in the Folder Browser or Storage Context pane,
     /// then refreshes the visible list immediately without requiring a full drive rescan.
     /// </summary>
     public async Task<bool> DeleteStorageFileAsync(string? path, CancellationToken cancellationToken)
@@ -1352,70 +1449,92 @@ public sealed partial class MainViewModel
             return false;
         }
 
-        try
+        var (outcome, _) = await DeleteStoragePathAsync(path, allowProtected: false, cancellationToken);
+        return outcome is DeleteOutcome.Deleted or DeleteOutcome.MovedToRecycleBin;
+    }
+
+    private void MarkStorageFolderEmptied(string folderPath)
+    {
+        var normalized = Path.TrimEndingDirectorySeparator(folderPath);
+        _folderBrowserExpanded.RemoveWhere(p =>
+            p.Equals(normalized, StringComparison.OrdinalIgnoreCase) ||
+            p.StartsWith(normalized + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+        _folderBrowserPreviewFiles.Remove(folderPath);
+        _folderBrowserPreviewFiles.Remove(normalized);
+        _folderBrowserPreviewFilesLoading.Remove(folderPath);
+        _folderBrowserPreviewFilesLoading.Remove(normalized);
+        _folderBrowserCompletedSizes[normalized] = new CompletedFolderSize(normalized, 0, 0, 0, AllocationAttempted: true);
+        _folderBrowserQuickSizes[normalized] = 0;
+
+        foreach (var item in _allBiggestFiles
+            .Where(file => file.Path.StartsWith(normalized + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            .ToList())
         {
-            await Task.Run(() =>
-            {
-                if (!File.Exists(path))
-                {
-                    return;
-                }
-
-                try
-                {
-                    File.SetAttributes(path, System.IO.FileAttributes.Normal);
-                }
-                catch
-                {
-                    // Best-effort attribute reset before delete.
-                }
-
-                File.Delete(path);
-            }, cancellationToken);
-
-            MarkStorageFileDeleted(path);
-            StatusMessage = $"Deleted {path}.";
-            AppLog.Info($"Deleted storage file '{path}'.");
-            return true;
+            _allBiggestFiles.Remove(item);
+            _biggestFiles.Remove(item);
         }
-        catch (FileNotFoundException)
+
+        RaisePropertyChanged(nameof(VisibleBiggestFilesText));
+
+        if (string.Equals(Path.TrimEndingDirectorySeparator(_folderBrowserPath), normalized, StringComparison.OrdinalIgnoreCase))
         {
-            MarkStorageFileDeleted(path);
-            StatusMessage = $"File was already gone: {path}.";
-            return true;
+            _ = BrowseFolderAsync(_folderBrowserPath);
+            return;
         }
-        catch (Exception ex)
+
+        if (_folderBrowserFileTree is null)
         {
-            AppLog.Error($"DeleteStorageFileAsync failed for '{path}'.", ex);
-            StatusMessage = $"Delete failed: {ex.Message}";
-            return false;
+            RebuildFolderBrowserPreview();
+        }
+        else
+        {
+            RebuildFolderBrowserRows();
         }
     }
 
-    private void MarkStorageFileDeleted(string path)
+    private void MarkStoragePathDeleted(string path)
     {
-        _folderBrowserDeletedFiles.Add(path);
+        var normalized = Path.TrimEndingDirectorySeparator(path);
+        _folderBrowserDeletedFiles.Add(normalized);
+        _folderBrowserExpanded.RemoveWhere(p =>
+            p.Equals(normalized, StringComparison.OrdinalIgnoreCase) ||
+            p.StartsWith(normalized + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
 
-        var parent = Path.GetDirectoryName(path);
+        var parent = Path.GetDirectoryName(normalized);
         if (!string.IsNullOrEmpty(parent))
         {
             _folderBrowserPreviewFiles.Remove(parent);
             _folderBrowserPreviewFilesLoading.Remove(parent);
         }
 
-        var matchingBiggest = _allBiggestFiles.FirstOrDefault(
-            item => string.Equals(item.Path, path, StringComparison.OrdinalIgnoreCase));
-        if (matchingBiggest is not null)
+        var matchingBiggest = _allBiggestFiles
+            .Where(item =>
+                string.Equals(item.Path, normalized, StringComparison.OrdinalIgnoreCase) ||
+                item.Path.StartsWith(normalized + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (matchingBiggest.Count > 0)
         {
-            _allBiggestFiles.Remove(matchingBiggest);
-            _biggestFiles.Remove(matchingBiggest);
+            foreach (var item in matchingBiggest)
+            {
+                _allBiggestFiles.Remove(item);
+                _biggestFiles.Remove(item);
+            }
+
             RaisePropertyChanged(nameof(VisibleBiggestFilesText));
         }
 
         if (_selectedStorageItem is not null &&
-            string.Equals(_selectedStorageItem.Path, path, StringComparison.OrdinalIgnoreCase))
+            (string.Equals(Path.TrimEndingDirectorySeparator(_selectedStorageItem.Path), normalized, StringComparison.OrdinalIgnoreCase) ||
+             _selectedStorageItem.Path.StartsWith(normalized + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
         {
             SelectedStorageItem = null;
+        }
+
+        if (string.Equals(Path.TrimEndingDirectorySeparator(_folderBrowserPath), normalized, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrEmpty(parent))
+        {
+            _ = BrowseFolderAsync(parent);
+            return;
         }
 
         if (_folderBrowserFileTree is null)

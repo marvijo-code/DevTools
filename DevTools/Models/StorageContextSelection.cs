@@ -29,6 +29,10 @@ public sealed class StorageContextSelection
 
     public bool CanDeleteFile { get; init; }
 
+    public bool CanDeletePath { get; init; }
+
+    public string DeleteActionText => CanDeleteFile ? "Delete File" : "Delete Folder";
+
     public bool HasSecondaryMetric => !string.IsNullOrWhiteSpace(SecondaryMetricText);
 
     public bool HasDetail => !string.IsNullOrWhiteSpace(DetailText);

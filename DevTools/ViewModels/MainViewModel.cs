@@ -6,6 +6,7 @@ using System.Text.Json;
 using DevTools.Infrastructure;
 using DevTools.Models;
 using DevTools.Services;
+using DevTools.Services.FolderSizes;
 using DevTools.Services.BiggestFiles;
 using DevTools.Services.DiskCleanup;
 
@@ -596,6 +597,7 @@ public sealed partial class MainViewModel : ObservableObject
             ClearLiveFolderSizes();
             SetProperty(ref _diskUsageAnalysis, "Scanning disk usage and streaming results as sections complete.",
                 nameof(DiskUsageAnalysis));
+            RaisePropertyChanged(nameof(ShowDiskUsageAnalysisBanner));
             SetDiskUsageStatus("Starting disk usage refresh...");
             SetDiskUsageActivityText(DiskUsageAnimationFrames[0]);
             StatusMessage = "Refreshing disk usage snapshot...";
@@ -609,6 +611,7 @@ public sealed partial class MainViewModel : ObservableObject
 
                 SetProperty(ref _diskUsageHeadline, update.Headline, nameof(DiskUsageHeadline));
                 SetProperty(ref _diskUsageAnalysis, update.Analysis, nameof(DiskUsageAnalysis));
+                RaisePropertyChanged(nameof(ShowDiskUsageAnalysisBanner));
                 SetDiskUsageSections(update.Sections);
                 SetProperty(ref _hasDiskUsageSnapshot, update.Sections.Count > 0 || update.IsCompleted,
                     nameof(HasDiskUsageSnapshot));
@@ -642,10 +645,16 @@ public sealed partial class MainViewModel : ObservableObject
             SetDiskUsageSections(snapshot.Sections);
             SetProperty(ref _diskUsageHeadline, snapshot.Headline, nameof(DiskUsageHeadline));
             SetProperty(ref _diskUsageAnalysis, snapshot.Analysis, nameof(DiskUsageAnalysis));
+            RaisePropertyChanged(nameof(ShowDiskUsageAnalysisBanner));
             SetProperty(ref _hasDiskUsageSnapshot, true, nameof(HasDiskUsageSnapshot));
             SetDiskUsageStatus($"Last disk refresh: {snapshot.CapturedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}");
             SetDiskUsageActivityText("Snapshot ready");
             RefreshFolderBrowserDrives(snapshot.BrowseRoots, scanCompleted: true);
+            if (!string.IsNullOrWhiteSpace(_folderBrowserPath))
+            {
+                SelectStoragePathContext(_folderBrowserPath, "Folder");
+            }
+            NotifyContextPanelSummariesChanged();
             refreshCleanup = true;
             StatusMessage = "Disk usage snapshot refreshed.";
             AppLog.Info("RefreshDiskUsageAsync completed.");
@@ -1712,7 +1721,7 @@ public sealed partial class MainViewModel : ObservableObject
                 {
                     incomingSection.IsExpanded = isExpanded;
                 }
-                else if (incomingSection.Title.StartsWith(DiskUsageAnalyzer.LargestFoldersSectionTitle, StringComparison.OrdinalIgnoreCase))
+                else if (DiskUsageSection.ShouldAutoExpandByDefault(incomingSection.Title))
                 {
                     incomingSection.IsExpanded = true;
                 }
@@ -1798,6 +1807,9 @@ public sealed partial class MainViewModel : ObservableObject
                 ? settings.ResourceIntervalSeconds
                 : 1;
             _runAsAdministrator = settings.RunAsAdministrator;
+            _leftPanelWidth = PanelLayoutCalculator.NormalizeLeftWidth(settings.LeftPanelWidth);
+            _rightPanelWidth = PanelLayoutCalculator.NormalizeRightWidth(settings.RightPanelWidth);
+            FolderPriorityRanker.Shared.LoadHistory(settings.RecentAccessedFolders);
         }
         catch (Exception ex)
         {
@@ -1847,7 +1859,10 @@ public sealed partial class MainViewModel : ObservableObject
                         BiggestFilesTopCount = _biggestFilesTopCount,
                         ResourceMonitoringEnabled = _resourceMonitoringEnabled,
                         ResourceIntervalSeconds = _resourceIntervalSeconds,
-                        RunAsAdministrator = _runAsAdministrator
+                        RunAsAdministrator = _runAsAdministrator,
+                        LeftPanelWidth = _leftPanelWidth,
+                        RightPanelWidth = _rightPanelWidth,
+                        RecentAccessedFolders = FolderPriorityRanker.Shared.ExportHistory()
                     },
                     AppSettingsJsonContext.Default.AppSettings));
             File.Move(SettingsFilePath + ".tmp", SettingsFilePath, overwrite: true);

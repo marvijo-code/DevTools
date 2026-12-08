@@ -125,4 +125,74 @@ public sealed class NativeFastEngineAndDeleterTests
             FastPathDeleter.Delete(root);
         }
     }
+
+    [Fact]
+    public async Task FastPathDeleter_DeleteBatchAsync_RemovesMultipleRootsAndFiresCallbackPerRoot()
+    {
+        var baseDir = Path.Combine(Path.GetTempPath(), "devtools-batchdel-" + Guid.NewGuid().ToString("N")[..8]);
+        var target = Path.Combine(Path.GetTempPath(), "devtools-batchdel-target-" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            Directory.CreateDirectory(target);
+            var sentinel = Path.Combine(target, "keep.txt");
+            File.WriteAllText(sentinel, "safe");
+
+            var roots = new List<string>();
+            for (var r = 0; r < 3; r++)
+            {
+                var root = Path.Combine(baseDir, $"wt-{r}");
+                Directory.CreateDirectory(Path.Combine(root, "sub"));
+                for (var f = 0; f < 25; f++)
+                {
+                    var file = Path.Combine(root, "sub", $"file-{f:D2}.dat");
+                    File.WriteAllBytes(file, new byte[256]);
+                    if (f % 5 == 0)
+                    {
+                        File.SetAttributes(file, FileAttributes.ReadOnly);
+                    }
+                }
+
+                roots.Add(root);
+            }
+
+            // Add a junction inside root 0 to verify batch delete unlinks it safely without touching target.
+            var junction = Path.Combine(roots[0], "linked");
+            using (var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{junction}\" \"{target}\"",
+                CreateNoWindow = true,
+                UseShellExecute = false
+            }))
+            {
+                proc?.WaitForExit(10_000);
+            }
+
+            var completedIndices = new System.Collections.Concurrent.ConcurrentBag<int>();
+            var outcomes = await FastPathDeleter.DeleteBatchAsync(
+                roots,
+                keepRoot: false,
+                onItemCompleted: (idx, _) => completedIndices.Add(idx));
+
+            Assert.Equal(3, outcomes.Length);
+            Assert.Equal(3, completedIndices.Count);
+            Assert.Equal([0, 1, 2], completedIndices.OrderBy(i => i).ToArray());
+
+            for (var r = 0; r < 3; r++)
+            {
+                Assert.True(outcomes[r].RootRemoved);
+                Assert.True(outcomes[r].UsedNative);
+                Assert.Equal(25, outcomes[r].FilesDeleted);
+                Assert.False(Directory.Exists(roots[r]));
+            }
+
+            Assert.True(File.Exists(sentinel));
+            Assert.Equal("safe", File.ReadAllText(sentinel));
+        }
+        finally
+        {
+            FastPathDeleter.Delete(baseDir);
+            FastPathDeleter.Delete(target);
+        }
+    }
 }

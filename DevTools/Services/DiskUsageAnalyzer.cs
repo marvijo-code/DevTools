@@ -33,6 +33,7 @@ public sealed class DiskUsageAnalyzer
     private readonly Dictionary<string, (FolderTree Tree, bool AllocationRequested, long InventoryVersion)> _overlayTrees =
         new(StringComparer.Ordinal);
     private Dictionary<string, string?> _volumeNames = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, DriveDescriptor> _drivesByRoot = new(StringComparer.OrdinalIgnoreCase);
     private VolumeMountAlias[] _mountAliases = [];
     private long _inventoryVersion;
 
@@ -85,7 +86,7 @@ public sealed class DiskUsageAnalyzer
         var sections = new List<DiskUsageSection>();
         foreach (var drive in drives)
         {
-            sections.Add(CreatePendingSection(LargestFoldersTitleFor(drive.DisplayRoot), $"Waiting to size every folder on {drive.DisplayRoot}."));
+            sections.Add(CreatePendingSection(LargestFoldersTitleFor(drive.FriendlyLabel), $"Waiting to size every folder on {drive.FriendlyLabel}."));
         }
 
         var derivedTitles = new[] { "User Profile", "AppData", "Repositories", "Installed Software", "Temp Hotspots", "Docker" };
@@ -137,12 +138,21 @@ public sealed class DiskUsageAnalyzer
         async Task<DriveScanResult> ScanVolumeAsync(int sectionIndex, int workerShare, CancellationToken scanToken)
         {
             var drive = drives[sectionIndex];
-            var title = LargestFoldersTitleFor(drive.DisplayRoot);
+            var title = LargestFoldersTitleFor(drive.FriendlyLabel);
             var lastStatus = DateTime.MinValue;
+            var completedTopFolders = new Dictionary<string, CompletedFolderSize>(StringComparer.OrdinalIgnoreCase);
             var driveProgress = new InlineProgress<FolderScanProgress>(update =>
             {
                 lock (progressLock)
                 {
+                    if (update.CompletedFolders.Count > 0)
+                    {
+                        foreach (var completed in update.CompletedFolders)
+                        {
+                            completedTopFolders[completed.Path] = completed;
+                        }
+                    }
+
                     var now = DateTime.UtcNow;
                     if ((now - lastStatus).TotalMilliseconds < 400 &&
                         update.CompletedFolders.Count == 0 && update.LiveSubfolders.Count == 0)
@@ -152,8 +162,9 @@ public sealed class DiskUsageAnalyzer
 
                     lastStatus = now;
                     var elapsed = update.Elapsed > TimeSpan.Zero ? $" ({update.Elapsed.TotalSeconds:F0}s)" : string.Empty;
-                    sections[sectionIndex] = CreatePendingSection(title, $"{update.EngineName}: {update.Message}{elapsed}");
-                    currentStatus = $"Volume {sectionIndex + 1} of {drives.Count} ({drive.DisplayRoot}): {update.Message}";
+                    var partialEntries = BuildPartialFolderEntries(completedTopFolders.Values);
+                    sections[sectionIndex] = CreatePendingSection(title, $"{update.EngineName}: {update.Message}{elapsed}", partialEntries);
+                    currentStatus = $"Volume {sectionIndex + 1} of {drives.Count} ({drive.FriendlyLabel}): {update.Message}";
                     progress?.Report(new DiskUsageProgress(headline, currentStatus, currentAnalysis, sections.ToList(), false)
                     {
                         CompletedFolders = update.CompletedFolders,
@@ -168,9 +179,22 @@ public sealed class DiskUsageAnalyzer
                 PublishVolumeTree(inventoryVersion, drive.RootPath, tree);
                 AppLog.Info($"Drive {drive.RootPath}: published logical sizes for {tree.FolderCount:N0} folders " +
                     $"in {tree.Elapsed.TotalSeconds:F1}s ahead of allocation.");
+                var logicalSection = BuildDriveSection(new DriveScanResult(drive, tree, tree.EngineName, "Logical sizes ready; measuring allocation..."));
+                var logicalDerived = string.Equals(drive.RootPath, systemRoot, StringComparison.OrdinalIgnoreCase)
+                    ? BuildDerivedSections(tree)
+                    : null;
                 lock (progressLock)
                 {
-                    currentStatus = $"Logical sizes ready for {drive.DisplayRoot}. Measuring allocation...";
+                    sections[sectionIndex] = logicalSection;
+                    if (logicalDerived is not null)
+                    {
+                        for (var i = 0; i < logicalDerived.Count; i++)
+                        {
+                            sections[drives.Count + i] = logicalDerived[i];
+                        }
+                    }
+
+                    currentStatus = $"Logical sizes ready for {drive.FriendlyLabel}. Measuring allocation...";
                     progress?.Report(new DiskUsageProgress(headline, currentStatus, currentAnalysis, sections.ToList(), false)
                     {
                         LogicalRoot = drive.RootPath
@@ -267,6 +291,7 @@ public sealed class DiskUsageAnalyzer
     internal long ReplaceVolumeInventory(IReadOnlyList<DriveDescriptor> drives, VolumeMountAlias[] mountAliases)
     {
         var volumeNames = drives.ToDictionary(drive => drive.RootPath, drive => drive.VolumeName, StringComparer.OrdinalIgnoreCase);
+        var drivesByRoot = drives.ToDictionary(drive => drive.RootPath, StringComparer.OrdinalIgnoreCase);
         lock (_treesLock)
         {
             bool StaysMounted(string root) =>
@@ -285,6 +310,7 @@ public sealed class DiskUsageAnalyzer
             }
 
             _volumeNames = volumeNames;
+            _drivesByRoot = drivesByRoot;
             _mountAliases = mountAliases;
             return ++_inventoryVersion;
         }
@@ -535,24 +561,56 @@ public sealed class DiskUsageAnalyzer
 
     internal string GetFolderBrowserDriveLabel(string root)
     {
-        if (WindowsVolumePaths.GetVolumeGuid(root) is not { } id)
-        {
-            return root;
-        }
-
         lock (_treesLock)
         {
+            if (_drivesByRoot.TryGetValue(root, out var drive))
+            {
+                return drive.FriendlyLabel;
+            }
+
+            if (WindowsVolumePaths.GetVolumeGuid(root) is { } guid)
+            {
+                foreach (var alias in _mountAliases)
+                {
+                    if (alias.AccessPath is { Length: 3 } &&
+                        alias.ScanRoot.Equals(root, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return alias.AccessPath;
+                    }
+                }
+
+                return $"Hidden partition ({guid.ToString("N")[..8]})";
+            }
+        }
+
+        return root;
+    }
+
+    internal bool IsHiddenSystemVolume(string root)
+    {
+        lock (_treesLock)
+        {
+            if (_drivesByRoot.TryGetValue(root, out var drive))
+            {
+                return drive.IsHiddenSystemPartition;
+            }
+
+            if (WindowsVolumePaths.GetVolumeGuid(root) is null)
+            {
+                return false;
+            }
+
             foreach (var alias in _mountAliases)
             {
                 if (alias.AccessPath is { Length: 3 } &&
                     alias.ScanRoot.Equals(root, StringComparison.OrdinalIgnoreCase))
                 {
-                    return alias.AccessPath;
+                    return false;
                 }
             }
-        }
 
-        return $"Volume {id.ToString("N")[..8]}";
+            return true;
+        }
     }
 
     private bool TryFindOverlayNode(string path, bool requireAllocation, out FolderTree? tree, out int node)
@@ -892,7 +950,7 @@ public sealed class DiskUsageAnalyzer
         var additionalVolumes = drives.Count(drive => !drive.HasDriveLetter);
         if (additionalVolumes > 0)
         {
-            parts = parts.Append($"{additionalVolumes} local volume(s) without drive letters in Drive Summary");
+            parts = parts.Append($"{additionalVolumes} hidden system partition(s) in Drive Summary");
         }
 
         return $"Snapshot {capturedAt:yyyy-MM-dd HH:mm:ss}. " + string.Join(". ", parts) + ".";
@@ -900,10 +958,10 @@ public sealed class DiskUsageAnalyzer
 
     private static DiskUsageSection BuildDriveSection(DriveScanResult result)
     {
-        var title = LargestFoldersTitleFor(result.Drive.DisplayRoot);
+        var title = LargestFoldersTitleFor(result.Drive.FriendlyLabel);
         if (result.Tree is null)
         {
-            return new DiskUsageSection(title, $"Could not size the folders on {result.Drive.DisplayRoot}. {result.Note}",
+            return new DiskUsageSection(title, $"Could not size the folders on {result.Drive.FriendlyLabel}. {result.Note}",
                 [DiskUsageEntry.CreateCompleted(result.Drive.RootPath, true, null, "Unavailable", result.Note)]);
         }
 
@@ -988,7 +1046,9 @@ public sealed class DiskUsageAnalyzer
         foreach (var drive in drives)
         {
             var label = string.IsNullOrWhiteSpace(drive.Label) ? drive.FileSystem : $"{drive.Label}, {drive.FileSystem}";
-            var display = string.IsNullOrWhiteSpace(label) ? drive.DisplayRoot : $"{drive.DisplayRoot} ({label})";
+            var display = drive.IsHiddenSystemPartition
+                ? FormatHiddenPartitionSummaryName(drive)
+                : string.IsNullOrWhiteSpace(label) ? drive.DisplayRoot : $"{drive.DisplayRoot} ({label})";
             results.TryGetValue(drive.RootPath, out var result);
             var tree = result?.Tree;
             var bitmap = tree?.NtfsAllocation?.Bitmap;
@@ -1067,6 +1127,19 @@ public sealed class DiskUsageAnalyzer
         }
 
         return new DiskUsageSection(DriveSummarySectionTitle, summary, entries);
+    }
+
+    private static string FormatHiddenPartitionSummaryName(DriveDescriptor drive)
+    {
+        var fsPart = string.IsNullOrWhiteSpace(drive.FileSystem) ? "hidden partition" : $"hidden partition, {drive.FileSystem}";
+        if (!string.IsNullOrWhiteSpace(drive.Label))
+        {
+            return $"{drive.Label} ({fsPart})";
+        }
+
+        return WindowsVolumePaths.GetVolumeGuid(drive.RootPath) is { } id
+            ? $"Hidden partition {id.ToString("N")[..8]} ({fsPart})"
+            : $"{drive.DisplayRoot} ({fsPart})";
     }
 
     private static string DescribeVolumeExtents(VolumeExtentSize[] extents, VolumeSpace? space)
@@ -1366,9 +1439,29 @@ public sealed class DiskUsageAnalyzer
         return RepositoryRootLocator.Resolve();
     }
 
-    private static DiskUsageSection CreatePendingSection(string title, string summary)
+    internal static DiskUsageSection CreatePendingSection(string title, string summary, IReadOnlyList<DiskUsageEntry>? partialEntries = null)
     {
-        return new DiskUsageSection(title, summary, [new DiskUsageEntry("Working...", "In progress", summary)]);
+        return new DiskUsageSection(title, summary, partialEntries ?? []);
+    }
+
+    internal static IReadOnlyList<DiskUsageEntry> BuildPartialFolderEntries(IEnumerable<CompletedFolderSize> completedFolders)
+    {
+        var entries = new List<DiskUsageEntry>();
+        foreach (var folder in completedFolders
+            .Where(item => (item.AllocatedBytes ?? item.LogicalBytes) is > 0)
+            .OrderByDescending(item => item.AllocatedBytes ?? item.LogicalBytes ?? 0)
+            .ThenBy(item => item.Path, StringComparer.OrdinalIgnoreCase)
+            .Take(LargestFolderCount))
+        {
+            var bytes = folder.AllocatedBytes ?? folder.LogicalBytes ?? 0;
+            var note = folder.FileCount > 0
+                ? $"{folder.FileCount:N0} files measured so far"
+                : "Measured during scan";
+            var entry = DiskUsageEntry.CreateCompleted(folder.Path, Directory.Exists(folder.Path), bytes, FormatBytes(bytes), note);
+            entries.Add(entry);
+        }
+
+        return entries;
     }
 
     private static string FormatBytes(long bytes) => ByteFormatter.Format(bytes);

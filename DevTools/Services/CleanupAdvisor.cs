@@ -52,7 +52,7 @@ public sealed class CleanupAdvisor
 
     private static string DownloadsPath => Path.Combine(UserProfile, "Downloads");
 
-    private static string DockerCompactScriptPath => Path.Combine(ResolveRepositoryRootPath(), "scripts", "free-up-docker-space.ps1");
+    private static string? ResolvedCompactionScriptPath => WslDiskService.FindExistingCompactionScript();
 
     private static IReadOnlyList<string> VsCodeCachePaths =>
     [
@@ -122,7 +122,7 @@ public sealed class CleanupAdvisor
                 DockerLeftoversKey,
                 "Docker build cache and dangling images",
                 CleanupVerdict.Safe,
-                "Untagged image layers and build cache that nothing uses. Running containers, tagged images, and volumes are kept. The space is freed inside Docker's disk; use 'Shrink Docker disk' afterwards to hand it back to Windows.",
+                "Untagged image layers and build cache that nothing uses. Running containers, tagged images, and volumes are kept. The space is freed inside Docker's disk; use 'Shrink WSL and Docker virtual disks' afterwards to hand it back to Windows.",
                 "Runs 'docker builder prune -f' and 'docker image prune -f'.",
                 "Clean",
                 CleanupActionKind.Clean),
@@ -145,13 +145,13 @@ public sealed class CleanupAdvisor
                 CleanupActionKind.Clean),
             new CleanupOption(
                 DockerCompactKey,
-                "Shrink Docker disk",
+                "Shrink WSL and Docker virtual disks",
                 CleanupVerdict.YourCall,
-                "Checking Docker...",
-                $"Opens an administrator PowerShell window running {DockerCompactScriptPath}. It asks you to press Enter, prunes Docker leftovers, stops Docker and WSL, then compacts the disk file. Start Docker again when it finishes.",
+                "Checking WSL and Docker virtual disks...",
+                "Opens an administrator PowerShell window to run fstrim inside each WSL distro, stop Docker Desktop and WSL, and compact every discovered .vhdx file back to Windows. Start Docker again when it finishes.",
                 "Open admin window",
                 CleanupActionKind.LaunchElevated,
-                DockerCompactScriptPath),
+                ResolvedCompactionScriptPath),
             new CleanupOption(
                 WorktreesKey,
                 "Merged git worktrees",
@@ -377,55 +377,79 @@ public sealed class CleanupAdvisor
             parts.Add($"Heads-up: {string.Join(", ", dataHolders.Select(container => container.Name))} may hold data (databases or uploaded files) that is lost with the container.");
         }
 
-        parts.Add("Running containers and volumes are kept. The space is freed inside Docker's disk; use 'Shrink Docker disk' afterwards.");
+        parts.Add("Running containers and volumes are kept. The space is freed inside Docker's disk; use 'Shrink WSL and Docker virtual disks' afterwards.");
         var bytes = unusedImages.Sum(image => image.SizeBytes) + facts.ContainersReclaimableBytes;
         return new CleanupEstimate(bytes, $"up to {CleanupRules.FormatBytes(bytes)}", Reason: string.Join(" ", parts));
     }
 
     private async Task<CleanupEstimate> EstimateDockerCompactAsync()
     {
-        if (!File.Exists(DockerCompactScriptPath))
+        var disks = await Task.Run(WslDiskService.DiscoverDisks);
+        if (disks.Count == 0)
         {
-            return new CleanupEstimate(null, "Script missing", IsAvailable: false, Reason: $"The compaction script was not found at {DockerCompactScriptPath}.");
+            return new CleanupEstimate(null, "No WSL/Docker disks", IsAvailable: false, Reason: "No WSL2 or Docker Desktop .vhdx virtual disks were found on this machine.");
         }
 
-        var diskBytes = Directory.Exists(Path.Combine(LocalAppData, "Docker", "wsl"))
-            ? Directory.EnumerateFiles(Path.Combine(LocalAppData, "Docker", "wsl"), "*.vhdx", SearchOption.AllDirectories).Sum(path => new FileInfo(path).Length)
-            : 0;
-        if (diskBytes == 0)
+        var totalBytes = disks.Sum(disk => disk.SizeBytes);
+        var dockerBytes = disks.Where(disk => disk.IsDocker).Sum(disk => disk.SizeBytes);
+        var wslDistros = disks.Where(disk => !disk.IsDocker).ToList();
+
+        var diskSummaries = disks.Take(4)
+            .Select(disk => $"{disk.Name} ({CleanupRules.FormatBytes(disk.SizeBytes)})")
+            .ToList();
+        if (disks.Count > 4)
         {
-            return new CleanupEstimate(null, "No Docker disk", IsAvailable: false, Reason: "No Docker Desktop disk file was found under Local AppData.");
+            diskSummaries.Add($"+{disks.Count - 4} more");
         }
+
+        var scriptPath = ResolvedCompactionScriptPath;
+        var scriptDescription = scriptPath is not null
+            ? $"Runs {scriptPath} in an administrator PowerShell window."
+            : "Runs the built-in WSL/Docker compaction script in an administrator PowerShell window.";
+        var whatHappens = $"{scriptDescription} Trims free blocks inside each WSL distro (fstrim), stops Docker Desktop and WSL, and compacts {disks.Count} virtual disk{(disks.Count == 1 ? string.Empty : "s")} ({string.Join(", ", diskSummaries)}).";
 
         var facts = await _dockerFacts.Value;
-        if (!facts.IsRunning)
+        var details = new List<string>
         {
-            return new CleanupEstimate(null, "unknown", Reason: $"Docker's disk file is {CleanupRules.FormatBytes(diskBytes)}. Docker is stopped, so how much of it is free space cannot be checked; the script starts Docker to find out.");
+            $"Found {disks.Count} virtual disk{(disks.Count == 1 ? string.Empty : "s")} totaling {CleanupRules.FormatBytes(totalBytes)}: {string.Join(", ", diskSummaries)}."
+        };
+
+        if (dockerBytes > 0 && facts.IsRunning)
+        {
+            var dockerFree = Math.Max(0, dockerBytes - facts.UsedBytes);
+            details.Add($"Docker's disk holds {CleanupRules.FormatBytes(dockerBytes)} on host vs {CleanupRules.FormatBytes(facts.UsedBytes)} used inside (about {CleanupRules.FormatBytes(dockerFree)} reclaimable from Docker alone).");
+            if (facts.RunningContainerCount > 0)
+            {
+                details.Add($"Compacting stops Docker and WSL, so {facts.RunningContainerCount} running container{(facts.RunningContainerCount == 1 ? string.Empty : "s")} will stop until restarted.");
+            }
+        }
+        else if (wslDistros.Count > 0)
+        {
+            details.Add("WSL2 .vhdx disks grow automatically and never shrink on their own after files are deleted inside Linux. Compacting trims free blocks and returns space to Windows.");
         }
 
-        var freeInside = Math.Max(0, diskBytes - facts.UsedBytes);
-        var running = facts.RunningContainerCount;
-        var stopsWhat = running == 0
-            ? "Nothing is running in Docker right now, so this is a good time."
-            : $"It stops Docker and WSL, so the {running} running container{(running == 1 ? string.Empty : "s")} go down until you start Docker again. Pick a moment when you are not testing.";
         return new CleanupEstimate(
-            freeInside,
-            $"about {CleanupRules.FormatBytes(freeInside)}",
-            Reason: $"Docker's disk file is {CleanupRules.FormatBytes(diskBytes)} but Docker only uses {CleanupRules.FormatBytes(facts.UsedBytes)} of it; the file never shrinks by itself. {stopsWhat} Run the Docker cleanups above first to make this bigger.");
+            totalBytes,
+            $"{CleanupRules.FormatBytes(totalBytes)} on disk",
+            IsAvailable: true,
+            Reason: string.Join(" ", details),
+            WhatHappens: whatHappens);
     }
 
     private static string LaunchDockerCompaction()
     {
         try
         {
+            var scriptPath = WslDiskService.EnsureCompactionScript();
+            var shellPath = WslDiskService.ResolveInteractivePowerShellPath();
             Process.Start(new ProcessStartInfo
             {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -NoExit -ExecutionPolicy Bypass -File \"{DockerCompactScriptPath}\"",
+                FileName = shellPath,
+                Arguments = $"-NoProfile -NoExit -ExecutionPolicy Bypass -File \"{scriptPath}\"",
                 UseShellExecute = true,
                 Verb = "runas"
             });
-            return "Started in an administrator window. Follow it there, then press 'Check again' when it finishes.";
+            return "Started WSL/Docker virtual disk compaction in an administrator window. Follow it there, then press 'Check again' when it finishes.";
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
@@ -456,7 +480,7 @@ public sealed class CleanupAdvisor
             reclaimed += CleanupRules.TryParseDockerSize(reclaimedLine?[(reclaimedLine.IndexOf(':') + 1)..]) ?? 0;
         }
 
-        var summary = $"Docker reports {CleanupRules.FormatBytes(reclaimed)} reclaimed inside its disk. Use 'Shrink Docker disk' to hand it back to Windows.";
+        var summary = $"Docker reports {CleanupRules.FormatBytes(reclaimed)} reclaimed inside its disk. Use 'Shrink WSL and Docker virtual disks' to hand it back to Windows.";
         return problems.Count == 0 ? summary : $"{summary} {string.Join(" ", problems)}";
     }
 
@@ -622,14 +646,6 @@ public sealed class CleanupAdvisor
     private static string FirstLines(string text, int count)
     {
         return string.Join(" ", SplitLines(text).Take(count));
-    }
-
-    private static string ResolveRepositoryRootPath()
-    {
-        var configuredPath = Environment.GetEnvironmentVariable("REPOS_ROOT");
-        return string.IsNullOrWhiteSpace(configuredPath)
-            ? Path.Combine(UserProfile, "source", "repos")
-            : configuredPath;
     }
 
     private sealed record CommandResult(int ExitCode, string Output, string Error);

@@ -79,7 +79,7 @@ public sealed record NativeWalkOutcome(
 public static class NativeFastEngine
 {
     private const string DllName = "devtools_native.dll";
-    private const uint ExpectedApiVersion = 1;
+    private const uint ExpectedApiVersion = 3;
     private static readonly Lazy<bool> Available = new(ProbeNativeLibrary);
 
     public static bool IsAvailable => OperatingSystem.IsWindows() && Available.Value;
@@ -152,6 +152,121 @@ public static class NativeFastEngine
                     UsedNative: true,
                     clock.Elapsed);
             }
+        }
+        finally
+        {
+            cancelHandle.Free();
+        }
+    }
+
+    public static unsafe FastDeleteOutcome[]? TryDeletePathsBatchNative(
+        IReadOnlyList<string> paths,
+        bool keepRoot = false,
+        Action<int, FastDeleteOutcome>? onItemCompleted = null,
+        int workerCount = 0,
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsAvailable || paths.Count == 0)
+        {
+            return null;
+        }
+
+        var count = paths.Count;
+        var offsets = new uint[count + 1];
+        var totalChars = 0;
+        for (var i = 0; i < count; i++)
+        {
+            offsets[i] = (uint)totalChars;
+            totalChars += paths[i]?.Length ?? 0;
+        }
+        offsets[count] = (uint)totalChars;
+
+        var concat = new char[Math.Max(1, totalChars)];
+        var cursor = 0;
+        for (var i = 0; i < count; i++)
+        {
+            var p = paths[i];
+            if (!string.IsNullOrEmpty(p))
+            {
+                p.CopyTo(0, concat, cursor, p.Length);
+                cursor += p.Length;
+            }
+        }
+
+        var clock = Stopwatch.StartNew();
+        var rawResults = new NativeFastDeleteResult[count];
+        var cancelFlag = new byte[1];
+        var cancelHandle = GCHandle.Alloc(cancelFlag, GCHandleType.Pinned);
+        using var registration = cancellationToken.Register(() => Volatile.Write(ref cancelFlag[0], 1));
+
+        BatchDeleteProgressDelegate? cbDelegate = null;
+        IntPtr cbPtr = IntPtr.Zero;
+        if (onItemCompleted is not null)
+        {
+            cbDelegate = (index, resultPtr, _) =>
+            {
+                try
+                {
+                    if (resultPtr is not null)
+                    {
+                        var r = *resultPtr;
+                        var itemOutcome = new FastDeleteOutcome(
+                            (long)r.FilesDeleted,
+                            (long)r.DirsDeleted,
+                            (long)r.BytesFreed,
+                            (long)r.Skipped,
+                            r.RootRemoved != 0,
+                            (int)r.LastError,
+                            UsedNative: true,
+                            clock.Elapsed);
+                        onItemCompleted((int)index, itemOutcome);
+                    }
+                }
+                catch
+                {
+                }
+            };
+            cbPtr = Marshal.GetFunctionPointerForDelegate(cbDelegate);
+        }
+
+        try
+        {
+            fixed (char* concatPtr = concat)
+            fixed (uint* offsetsPtr = offsets)
+            fixed (NativeFastDeleteResult* resultsPtr = rawResults)
+            {
+                dt_fast_delete_paths_batch(
+                    (ushort*)concatPtr,
+                    (uint)totalChars,
+                    offsetsPtr,
+                    (uint)count,
+                    keepRoot ? 1u : 0u,
+                    (uint)Math.Max(0, workerCount),
+                    (byte*)cancelHandle.AddrOfPinnedObject(),
+                    resultsPtr,
+                    cbPtr,
+                    IntPtr.Zero);
+            }
+
+            GC.KeepAlive(cbDelegate);
+            clock.Stop();
+
+            var outcomes = new FastDeleteOutcome[count];
+            for (var i = 0; i < count; i++)
+            {
+                var r = rawResults[i];
+                outcomes[i] = new FastDeleteOutcome(
+                    (long)r.FilesDeleted,
+                    (long)r.DirsDeleted,
+                    (long)r.BytesFreed,
+                    (long)r.Skipped,
+                    r.RootRemoved != 0,
+                    (int)r.LastError,
+                    UsedNative: true,
+                    clock.Elapsed);
+            }
+
+            return outcomes;
         }
         finally
         {
@@ -393,6 +508,426 @@ public static class NativeFastEngine
         return Encoding.UTF8.GetString(blob, start, end - start);
     }
 
+    public static unsafe IReadOnlyList<NativeDiscoveredRepo>? TryDiscoverWorktreesNative(
+        string rootPath,
+        int workerCount = 0,
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsAvailable || string.IsNullOrWhiteSpace(rootPath))
+        {
+            return null;
+        }
+
+        var cancelFlag = new byte[1];
+        var cancelHandle = GCHandle.Alloc(cancelFlag, GCHandleType.Pinned);
+        using var registration = cancellationToken.Register(() => Volatile.Write(ref cancelFlag[0], 1));
+        IntPtr bufPtr = IntPtr.Zero;
+        try
+        {
+            fixed (char* pathPtr = rootPath)
+            {
+                bufPtr = dt_fast_discover_worktrees(
+                    (ushort*)pathPtr,
+                    (uint)rootPath.Length,
+                    (uint)Math.Max(0, workerCount),
+                    (byte*)cancelHandle.AddrOfPinnedObject());
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (bufPtr == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            var data = ReadNativeByteBuffer(bufPtr);
+            return ParseDiscoveredRepos(data);
+        }
+        finally
+        {
+            if (bufPtr != IntPtr.Zero)
+            {
+                dt_free_byte_buffer(bufPtr);
+            }
+            cancelHandle.Free();
+        }
+    }
+
+    public static unsafe NativeRepoRefs? TryReadRepoRefsNative(string repoPath)
+    {
+        if (!IsAvailable || string.IsNullOrWhiteSpace(repoPath))
+        {
+            return null;
+        }
+
+        IntPtr bufPtr = IntPtr.Zero;
+        try
+        {
+            fixed (char* pathPtr = repoPath)
+            {
+                bufPtr = dt_fast_read_repo_refs((ushort*)pathPtr, (uint)repoPath.Length);
+            }
+
+            if (bufPtr == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            var data = ReadNativeByteBuffer(bufPtr);
+            return ParseRepoRefs(data);
+        }
+        finally
+        {
+            if (bufPtr != IntPtr.Zero)
+            {
+                dt_free_byte_buffer(bufPtr);
+            }
+        }
+    }
+
+    public static unsafe FastBatchMeasureOutcome[]? TryMeasureDirectoriesBatchNative(
+        IReadOnlyList<string> paths,
+        Action<int, long>? onItemCompleted = null,
+        int workerCount = 0,
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsAvailable || paths.Count == 0)
+        {
+            return null;
+        }
+
+        var count = paths.Count;
+        var offsets = new uint[count + 1];
+        var totalChars = 0;
+        for (var i = 0; i < count; i++)
+        {
+            offsets[i] = (uint)totalChars;
+            totalChars += paths[i]?.Length ?? 0;
+        }
+        offsets[count] = (uint)totalChars;
+
+        var concat = new char[Math.Max(1, totalChars)];
+        var cursor = 0;
+        for (var i = 0; i < count; i++)
+        {
+            var p = paths[i];
+            if (!string.IsNullOrEmpty(p))
+            {
+                p.CopyTo(0, concat, cursor, p.Length);
+                cursor += p.Length;
+            }
+        }
+
+        var rawResults = new NativeFastBatchMeasureItem[count];
+        var cancelFlag = new byte[1];
+        var cancelHandle = GCHandle.Alloc(cancelFlag, GCHandleType.Pinned);
+        using var registration = cancellationToken.Register(() => Volatile.Write(ref cancelFlag[0], 1));
+
+        BatchMeasureProgressDelegate? cbDelegate = null;
+        IntPtr cbPtr = IntPtr.Zero;
+        if (onItemCompleted is not null)
+        {
+            cbDelegate = (index, bytes, _) =>
+            {
+                try
+                {
+                    onItemCompleted((int)index, (long)bytes);
+                }
+                catch
+                {
+                }
+            };
+            cbPtr = Marshal.GetFunctionPointerForDelegate(cbDelegate);
+        }
+
+        try
+        {
+            fixed (char* concatPtr = concat)
+            fixed (uint* offsetsPtr = offsets)
+            fixed (NativeFastBatchMeasureItem* resultsPtr = rawResults)
+            {
+                dt_fast_measure_dirs_batch(
+                    (ushort*)concatPtr,
+                    (uint)totalChars,
+                    offsetsPtr,
+                    (uint)count,
+                    (uint)Math.Max(0, workerCount),
+                    (byte*)cancelHandle.AddrOfPinnedObject(),
+                    resultsPtr,
+                    cbPtr,
+                    IntPtr.Zero);
+            }
+
+            GC.KeepAlive(cbDelegate);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var outcomes = new FastBatchMeasureOutcome[count];
+            for (var i = 0; i < count; i++)
+            {
+                outcomes[i] = new FastBatchMeasureOutcome(
+                    (long)rawResults[i].TotalBytes,
+                    (long)rawResults[i].TotalFiles,
+                    (long)rawResults[i].TotalDirs,
+                    rawResults[i].ContentHash,
+                    rawResults[i].Incomplete != 0);
+            }
+            return outcomes;
+        }
+        finally
+        {
+            cancelHandle.Free();
+        }
+    }
+
+    public static unsafe NativeWorktreeScanOutcome[]? TryScanWorktreesBatchNative(
+        IReadOnlyList<NativeWorktreeScanSpec> specs,
+        Action<int, long, int, bool>? onItemCompleted = null,
+        int workerCount = 0,
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsAvailable || specs.Count == 0)
+        {
+            return null;
+        }
+
+        var specBytes = EncodeScanSpecs(specs);
+        var count = specs.Count;
+        var rawResults = new NativeFastWorktreeScanResult[count];
+        var cancelFlag = new byte[1];
+        var cancelHandle = GCHandle.Alloc(cancelFlag, GCHandleType.Pinned);
+        using var registration = cancellationToken.Register(() => Volatile.Write(ref cancelFlag[0], 1));
+
+        WorktreeScanProgressDelegate? cbDelegate = null;
+        IntPtr cbPtr = IntPtr.Zero;
+        if (onItemCompleted is not null)
+        {
+            cbDelegate = (index, bytes, dirtyCount, resolved, _) =>
+            {
+                try
+                {
+                    onItemCompleted((int)index, (long)bytes, dirtyCount, resolved != 0);
+                }
+                catch
+                {
+                }
+            };
+            cbPtr = Marshal.GetFunctionPointerForDelegate(cbDelegate);
+        }
+
+        try
+        {
+            fixed (byte* specPtr = specBytes)
+            fixed (NativeFastWorktreeScanResult* resultsPtr = rawResults)
+            {
+                dt_fast_scan_worktrees_batch(
+                    specPtr,
+                    (uint)specBytes.Length,
+                    (uint)count,
+                    (uint)Math.Max(0, workerCount),
+                    (byte*)cancelHandle.AddrOfPinnedObject(),
+                    resultsPtr,
+                    cbPtr,
+                    IntPtr.Zero);
+            }
+
+            GC.KeepAlive(cbDelegate);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var outcomes = new NativeWorktreeScanOutcome[count];
+            for (var i = 0; i < count; i++)
+            {
+                outcomes[i] = new NativeWorktreeScanOutcome(
+                    (long)rawResults[i].TotalBytes,
+                    (long)rawResults[i].TotalFiles,
+                    (long)rawResults[i].TotalDirs,
+                    rawResults[i].Incomplete != 0,
+                    rawResults[i].DirtyCount,
+                    rawResults[i].StatusResolved != 0,
+                    rawResults[i].FallbackReason);
+            }
+            return outcomes;
+        }
+        finally
+        {
+            cancelHandle.Free();
+        }
+    }
+
+    private static byte[] ReadNativeByteBuffer(IntPtr bufPtr)
+    {
+        var header = Marshal.PtrToStructure<NativeByteBufferStruct>(bufPtr);
+        if (header.Data == IntPtr.Zero || header.Len == 0)
+        {
+            return [];
+        }
+
+        var bytes = new byte[header.Len];
+        Marshal.Copy(header.Data, bytes, 0, (int)header.Len);
+        return bytes;
+    }
+
+    private static byte[] EncodeScanSpecs(IReadOnlyList<NativeWorktreeScanSpec> specs)
+    {
+        using var ms = new MemoryStream(specs.Count * 256);
+        using var writer = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        writer.Write((uint)specs.Count);
+        foreach (var s in specs)
+        {
+            WriteUtf8Str(writer, s.WorktreePath);
+            WriteUtf8Str(writer, s.RepoGitDir);
+            WriteUtf8Str(writer, s.IndexPath);
+            WriteUtf8Str(writer, s.HeadTreeSha);
+            uint flags = 0;
+            if (s.MeasureSize) flags |= 1u << 0;
+            if (s.CheckStatus) flags |= 1u << 1;
+            if (s.AutoCrlf) flags |= 1u << 2;
+            writer.Write(flags);
+        }
+        writer.Flush();
+        return ms.ToArray();
+    }
+
+    private static void WriteUtf8Str(BinaryWriter writer, string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            writer.Write(0u);
+            return;
+        }
+
+        var bytes = Encoding.UTF8.GetBytes(value);
+        writer.Write((uint)bytes.Length);
+        writer.Write(bytes);
+    }
+
+    private static string ReadUtf8Str(BinaryReader reader)
+    {
+        var len = reader.ReadUInt32();
+        if (len == 0)
+        {
+            return string.Empty;
+        }
+
+        var bytes = reader.ReadBytes((int)len);
+        return Encoding.UTF8.GetString(bytes);
+    }
+
+    private static List<NativeDiscoveredRepo> ParseDiscoveredRepos(byte[] data)
+    {
+        if (data.Length < 4)
+        {
+            return [];
+        }
+
+        using var ms = new MemoryStream(data, writable: false);
+        using var reader = new BinaryReader(ms, Encoding.UTF8);
+        var repoCount = reader.ReadUInt32();
+        var repos = new List<NativeDiscoveredRepo>((int)repoCount);
+        for (var r = 0; r < repoCount; r++)
+        {
+            var repoPath = ReadUtf8Str(reader);
+            var repoName = ReadUtf8Str(reader);
+            var baseRef = ReadUtf8Str(reader);
+            var baseTipSha = ReadUtf8Str(reader);
+            var remoteOriginUrl = ReadUtf8Str(reader);
+            var autoCrlf = reader.ReadByte() != 0;
+            var needsGitFallback = reader.ReadByte() != 0;
+
+            var originBranchCount = reader.ReadUInt32();
+            var originBranches = new HashSet<string>((int)originBranchCount, StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < originBranchCount; i++)
+            {
+                originBranches.Add(ReadUtf8Str(reader));
+            }
+
+            var refShaCount = reader.ReadUInt32();
+            var allRefShas = new HashSet<string>((int)refShaCount, StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < refShaCount; i++)
+            {
+                allRefShas.Add(ReadUtf8Str(reader));
+            }
+
+            var wtCount = reader.ReadUInt32();
+            var worktrees = new List<NativeDiscoveredWorktree>((int)wtCount);
+            for (var i = 0; i < wtCount; i++)
+            {
+                var adminName = ReadUtf8Str(reader);
+                var adminDir = ReadUtf8Str(reader);
+                var path = ReadUtf8Str(reader);
+                var headSha = ReadUtf8Str(reader);
+                var branch = ReadUtf8Str(reader);
+                var isDetached = reader.ReadByte() != 0;
+                var isLocked = reader.ReadByte() != 0;
+                var isMissing = reader.ReadByte() != 0;
+                var remoteBranchExists = reader.ReadByte() != 0;
+                worktrees.Add(new NativeDiscoveredWorktree(
+                    adminName,
+                    adminDir,
+                    path,
+                    headSha,
+                    branch,
+                    isDetached,
+                    isLocked,
+                    isMissing,
+                    remoteBranchExists));
+            }
+
+            repos.Add(new NativeDiscoveredRepo(
+                repoPath,
+                repoName,
+                baseRef,
+                baseTipSha,
+                remoteOriginUrl,
+                autoCrlf,
+                needsGitFallback,
+                originBranches,
+                allRefShas,
+                worktrees));
+        }
+
+        return repos;
+    }
+
+    private static NativeRepoRefs? ParseRepoRefs(byte[] data)
+    {
+        if (data.Length < 4)
+        {
+            return null;
+        }
+
+        using var ms = new MemoryStream(data, writable: false);
+        using var reader = new BinaryReader(ms, Encoding.UTF8);
+        var baseRef = ReadUtf8Str(reader);
+        var baseTipSha = ReadUtf8Str(reader);
+        var remoteOriginUrl = ReadUtf8Str(reader);
+        var autoCrlf = reader.ReadByte() != 0;
+        var needsGitFallback = reader.ReadByte() != 0;
+
+        var originBranchCount = reader.ReadUInt32();
+        var originBranches = new HashSet<string>((int)originBranchCount, StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < originBranchCount; i++)
+        {
+            originBranches.Add(ReadUtf8Str(reader));
+        }
+
+        var refShaCount = reader.ReadUInt32();
+        var allRefShas = new HashSet<string>((int)refShaCount, StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < refShaCount; i++)
+        {
+            allRefShas.Add(ReadUtf8Str(reader));
+        }
+
+        return new NativeRepoRefs(baseRef, baseTipSha, remoteOriginUrl, autoCrlf, needsGitFallback, originBranches, allRefShas);
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private unsafe delegate void BatchDeleteProgressDelegate(uint index, NativeFastDeleteResult* result, IntPtr userData);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void BatchMeasureProgressDelegate(uint index, ulong totalBytes, IntPtr userData);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void WorktreeScanProgressDelegate(uint index, ulong totalBytes, int dirtyCount, uint statusResolved, IntPtr userData);
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern uint dt_api_version();
 
@@ -403,6 +938,19 @@ public static class NativeFastEngine
         uint keepRoot,
         uint workerCount,
         byte* cancelPtr);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void dt_fast_delete_paths_batch(
+        ushort* pathsUtf16,
+        uint totalU16Len,
+        uint* pathOffsets,
+        uint count,
+        uint keepRoot,
+        uint workerCount,
+        byte* cancelPtr,
+        NativeFastDeleteResult* resultsOut,
+        IntPtr progressCb,
+        IntPtr userData);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern unsafe IntPtr dt_fast_walk_tree(
@@ -420,4 +968,129 @@ public static class NativeFastEngine
         uint pathLen,
         uint workerCount,
         byte* cancelPtr);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dt_free_byte_buffer(IntPtr ptr);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe IntPtr dt_fast_discover_worktrees(
+        ushort* rootPtr,
+        uint rootLen,
+        uint workerCount,
+        byte* cancelPtr);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe IntPtr dt_fast_read_repo_refs(
+        ushort* repoPtr,
+        uint repoLen);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void dt_fast_measure_dirs_batch(
+        ushort* pathsUtf16,
+        uint totalU16Len,
+        uint* pathOffsets,
+        uint count,
+        uint workerCount,
+        byte* cancelPtr,
+        NativeFastBatchMeasureItem* resultsOut,
+        IntPtr progressCb,
+        IntPtr userData);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void dt_fast_scan_worktrees_batch(
+        byte* specPtr,
+        uint specLen,
+        uint count,
+        uint workerCount,
+        byte* cancelPtr,
+        NativeFastWorktreeScanResult* resultsOut,
+        IntPtr progressCb,
+        IntPtr userData);
 }
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeByteBufferStruct
+{
+    public IntPtr Data;
+    public uint Len;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeFastBatchMeasureItem
+{
+    public ulong TotalBytes;
+    public ulong TotalFiles;
+    public ulong TotalDirs;
+    public ulong ContentHash;
+    public uint Incomplete;
+    public uint Pad;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeFastWorktreeScanResult
+{
+    public ulong TotalBytes;
+    public ulong TotalFiles;
+    public ulong TotalDirs;
+    public uint Incomplete;
+    public int DirtyCount;
+    public uint StatusResolved;
+    public uint FallbackReason;
+}
+
+public readonly record struct FastBatchMeasureOutcome(
+    long TotalBytes,
+    long TotalFiles,
+    long TotalDirs,
+    ulong ContentHash,
+    bool Incomplete);
+
+public sealed record NativeDiscoveredWorktree(
+    string AdminName,
+    string AdminDir,
+    string Path,
+    string HeadSha,
+    string Branch,
+    bool IsDetached,
+    bool IsLocked,
+    bool IsMissing,
+    bool RemoteBranchExists);
+
+public sealed record NativeDiscoveredRepo(
+    string RepoPath,
+    string RepoName,
+    string BaseRef,
+    string BaseTipSha,
+    string RemoteOriginUrl,
+    bool AutoCrlf,
+    bool NeedsGitFallback,
+    HashSet<string> OriginBranches,
+    HashSet<string> AllRefShas,
+    IReadOnlyList<NativeDiscoveredWorktree> Worktrees);
+
+public sealed record NativeRepoRefs(
+    string BaseRef,
+    string BaseTipSha,
+    string RemoteOriginUrl,
+    bool AutoCrlf,
+    bool NeedsGitFallback,
+    HashSet<string> OriginBranches,
+    HashSet<string> AllRefShas);
+
+public sealed record NativeWorktreeScanSpec(
+    string WorktreePath,
+    string RepoGitDir,
+    string IndexPath,
+    string HeadTreeSha,
+    bool MeasureSize,
+    bool CheckStatus,
+    bool AutoCrlf);
+
+public readonly record struct NativeWorktreeScanOutcome(
+    long TotalBytes,
+    long TotalFiles,
+    long TotalDirs,
+    bool Incomplete,
+    int DirtyCount,
+    bool StatusResolved,
+    uint FallbackReason);

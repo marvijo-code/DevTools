@@ -136,4 +136,52 @@ public sealed class DiskUsageSectionTests
             child => Assert.Equal("R:\\Repos\\medium.zip", child.Path),
             child => Assert.Equal("R:\\Repos\\small.txt", child.Path));
     }
+
+    [Fact]
+    public void CreatePendingSection_HasNoFakeWorkingEntryDuplicatingSummary()
+    {
+        const string summary = "Folder walk: Measuring logical sizes: 90,944 files in 43,338 folders so far. (33s)";
+
+        var section = DevTools.Services.DiskUsageAnalyzer.CreatePendingSection("Largest Folders - C:\\", summary);
+
+        Assert.Equal(summary, section.Summary);
+        Assert.Empty(section.Entries);
+        Assert.False(section.HasEntries);
+        Assert.True(section.IsPending);
+    }
+
+    [Fact]
+    public void BuildPartialFolderEntries_StreamsMeasuredFoldersLargestFirst()
+    {
+        var entries = DevTools.Services.DiskUsageAnalyzer.BuildPartialFolderEntries(
+        [
+            new DevTools.Services.FolderSizes.CompletedFolderSize(@"C:\Small", 1_000, null, 3, false),
+            new DevTools.Services.FolderSizes.CompletedFolderSize(@"C:\HotRepo", 50_000_000, null, 420, false),
+            new DevTools.Services.FolderSizes.CompletedFolderSize(@"C:\Empty", 0, null, 0, false)
+        ]);
+
+        Assert.Collection(
+            entries,
+            first =>
+            {
+                Assert.Equal(@"C:\HotRepo", first.Path);
+                Assert.Equal(50_000_000, first.SizeBytes);
+            },
+            second =>
+            {
+                Assert.Equal(@"C:\Small", second.Path);
+                Assert.Equal(1_000, second.SizeBytes);
+            });
+    }
+
+    [Theory]
+    [InlineData(@"Largest Folders - C:\", true)]
+    [InlineData(@"Largest Folders - D:\", true)]
+    [InlineData(@"Largest Folders - \\?\Volume{06a8f1d3-590e-434f-8b3b-fab94680b350}\", false)]
+    [InlineData("User Profile", false)]
+    [InlineData("Drive Summary", false)]
+    public void ShouldAutoExpandByDefault_OnlyExpandsDriveLetterLargestFolders(string title, bool expected)
+    {
+        Assert.Equal(expected, DiskUsageSection.ShouldAutoExpandByDefault(title));
+    }
 }

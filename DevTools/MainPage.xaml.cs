@@ -23,6 +23,8 @@ public sealed partial class MainPage : Page
     private CancellationTokenSource? _selectionCts;
     private bool _isConfirmationDialogOpen;
     private bool _startupRenderRecorded;
+    private double _dragStartLeftWidth;
+    private double _dragStartRightWidth;
 
     public MainViewModel ViewModel { get; } = new((Application.Current as App)?.TakeStartupSettingsRead());
 
@@ -32,6 +34,8 @@ public sealed partial class MainPage : Page
         DataContext = ViewModel;
         _windowZoomController = new WindowZoomController(RootLayoutGrid);
         RegisterZoomKeyboardAccelerators();
+        InitializePanelSplitters();
+        ApplyPanelWidths(0);
 
         ApplyActivePaneState();
         RootLayoutGrid.KeyDown += RootLayoutGrid_KeyDown;
@@ -634,6 +638,14 @@ public sealed partial class MainPage : Page
         await ViewModel.RemoveWorktreeAsync(item, CancellationToken.None);
     }
 
+    private void WorktreeSelection_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is CheckBox { Tag: WorktreeItem item } checkBox)
+        {
+            item.IsSelected = checkBox.IsChecked == true;
+        }
+    }
+
     private void FilterSafeWorktrees_Click(object sender, RoutedEventArgs e)
     {
         ViewModel.FilterToSafeAndSelectAll();
@@ -714,11 +726,16 @@ public sealed partial class MainPage : Page
             });
             body.Children.Add(deleteMergedBranchesBox);
 
+            var anySafeUnknownSize = plan.SafeItems.Any(i => !i.IsMissing && !i.IsSizeKnown);
+            var safeButtonLabel = plan.SafeBytes == 0 && anySafeUnknownSize
+                ? $"Remove {plan.SafeItems.Count} Safe"
+                : $"Remove {plan.SafeItems.Count} Safe ({WorktreeItem.FormatBytes(plan.SafeBytes)})";
+
             var confirm = await ShowConfirmationDialogAsync(() => new ContentDialog
             {
                 Title = $"Remove {plan.SafeItems.Count} Safe Worktree(s)?",
                 Content = body,
-                PrimaryButtonText = $"Remove {plan.SafeItems.Count} Safe ({WorktreeItem.FormatBytes(plan.SafeBytes)})",
+                PrimaryButtonText = safeButtonLabel,
                 CloseButtonText = "Cancel",
                 DefaultButton = ContentDialogButton.Close,
                 XamlRoot = XamlRoot
@@ -784,6 +801,9 @@ public sealed partial class MainPage : Page
             {
                 return;
             }
+
+            // Allow WinUI/Uno to finish tearing down Dialog 1 before opening Dialog 2.
+            await Task.Delay(50);
         }
 
         // Explicit approval prompt for unmerged/dirty/unsafe worktrees.
@@ -836,7 +856,7 @@ public sealed partial class MainPage : Page
             {
                 dialog.IsPrimaryButtonEnabled =
                     ackCheckBox.IsChecked == true &&
-                    string.Equals(phraseBox.Text?.Trim(), "APPROVE", StringComparison.Ordinal);
+                    string.Equals(phraseBox.Text?.Trim(), "APPROVE", StringComparison.OrdinalIgnoreCase);
             }
 
             ackCheckBox.Checked += (_, _) => UpdateEnabled();
@@ -1065,6 +1085,8 @@ public sealed partial class MainPage : Page
         {
             return;
         }
+
+        ViewModel.SelectStorageEntry(entry);
 
         if (!entry.IsExpanded && entry.CanExpand && !entry.HasLoadedChildren)
         {
@@ -1610,6 +1632,9 @@ public sealed partial class MainPage : Page
         SetDeferredPaneVisibility(DetailsScroll, nameof(DetailsScroll), isWorkflowVisible);
         SetDeferredPaneVisibility(ProcessDetailsScroll, nameof(ProcessDetailsScroll), isKillVisible);
         SetDeferredPaneVisibility(StorageOverviewScroll, nameof(StorageOverviewScroll), isDiskVisible);
+        SetDeferredPaneVisibility(OpenWorkDetailsScroll, nameof(OpenWorkDetailsScroll), isOpenWorkVisible);
+        SetDeferredPaneVisibility(WorktreesDetailsScroll, nameof(WorktreesDetailsScroll), isWorktreesVisible);
+        SetDeferredPaneVisibility(ProjectsDetailsScroll, nameof(ProjectsDetailsScroll), isProjectsVisible);
         SetDeferredPaneVisibility(SystemOverviewScroll, nameof(SystemOverviewScroll), isResourcesVisible);
         if (isKillVisible)
         {
@@ -1655,6 +1680,343 @@ public sealed partial class MainPage : Page
         {
             pane.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         }
+    }
+
+    private void InitializePanelSplitters()
+    {
+        LeftPanelSplitter.DragStarted += (_, _) =>
+        {
+            _dragStartLeftWidth = LeftNavColumn.Width.Value;
+        };
+        LeftPanelSplitter.DragDelta += (_, deltaX) =>
+        {
+            var nextLeft = PanelLayoutCalculator.ApplyLeftSplitterDelta(
+                WorkspaceContentGrid.ActualWidth,
+                _dragStartLeftWidth,
+                DetailsColumn.Width.Value,
+                deltaX);
+            LeftNavColumn.Width = new GridLength(nextLeft, GridUnitType.Pixel);
+            ViewModel.UpdatePanelWidths(nextLeft, DetailsColumn.Width.Value, persist: false);
+        };
+        LeftPanelSplitter.DragCompleted += (_, _) =>
+        {
+            ViewModel.UpdatePanelWidths(LeftNavColumn.Width.Value, DetailsColumn.Width.Value, persist: true);
+        };
+        LeftPanelSplitter.ResetRequested += (_, _) =>
+        {
+            ViewModel.UpdatePanelWidths(PanelLayoutCalculator.DefaultLeftPanelWidth, ViewModel.RightPanelWidth, persist: true);
+            ApplyPanelWidths(WorkspaceContentGrid.ActualWidth);
+        };
+
+        RightPanelSplitter.DragStarted += (_, _) =>
+        {
+            _dragStartRightWidth = DetailsColumn.Width.Value;
+        };
+        RightPanelSplitter.DragDelta += (_, deltaX) =>
+        {
+            var nextRight = PanelLayoutCalculator.ApplyRightSplitterDelta(
+                WorkspaceContentGrid.ActualWidth,
+                LeftNavColumn.Width.Value,
+                _dragStartRightWidth,
+                deltaX);
+            DetailsColumn.Width = new GridLength(nextRight, GridUnitType.Pixel);
+            ViewModel.UpdatePanelWidths(LeftNavColumn.Width.Value, nextRight, persist: false);
+        };
+        RightPanelSplitter.DragCompleted += (_, _) =>
+        {
+            ViewModel.UpdatePanelWidths(LeftNavColumn.Width.Value, DetailsColumn.Width.Value, persist: true);
+        };
+        RightPanelSplitter.ResetRequested += (_, _) =>
+        {
+            ViewModel.UpdatePanelWidths(ViewModel.LeftPanelWidth, PanelLayoutCalculator.DefaultRightPanelWidth, persist: true);
+            ApplyPanelWidths(WorkspaceContentGrid.ActualWidth);
+        };
+    }
+
+    private void WorkspaceContentGrid_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        ApplyPanelWidths(e.NewSize.Width);
+    }
+
+    private void ApplyPanelWidths(double availableWidth)
+    {
+        var resolved = PanelLayoutCalculator.ResolveWidths(
+            availableWidth,
+            ViewModel.LeftPanelWidth,
+            ViewModel.RightPanelWidth);
+        LeftNavColumn.Width = new GridLength(resolved.LeftWidth, GridUnitType.Pixel);
+        DetailsColumn.Width = new GridLength(resolved.RightWidth, GridUnitType.Pixel);
+    }
+
+    private void SelectFolderBrowserRow_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: FolderBrowserRow row } container)
+        {
+            return;
+        }
+
+        if (IsInsideInteractiveButton(e.OriginalSource as DependencyObject, container))
+        {
+            return;
+        }
+
+        ViewModel.SelectStorageFolderRow(row);
+        if (row.CanExpand)
+        {
+            ViewModel.ToggleFolderRow(row.Path);
+        }
+    }
+
+    private static bool IsInsideInteractiveButton(DependencyObject? source, DependencyObject stopAt)
+    {
+        var current = source;
+        while (current is not null && !ReferenceEquals(current, stopAt))
+        {
+            if (current is Microsoft.UI.Xaml.Controls.Primitives.ButtonBase)
+            {
+                return true;
+            }
+
+            current = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(current);
+        }
+
+        return false;
+    }
+
+    private async void DeleteFolderBrowserPath_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: FolderBrowserRow row } || !row.CanDelete)
+        {
+            return;
+        }
+
+        await ConfirmAndDeleteStoragePathAsync(row.Path, row.SizeText);
+    }
+
+    private async void DeleteSelectedStoragePath_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: StorageContextSelection selection } || !selection.CanDeletePath)
+        {
+            return;
+        }
+
+        await ConfirmAndDeleteStoragePathAsync(selection.Path, selection.SizeText);
+    }
+
+    private async void DeletePath_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement element || element.Tag is not string rawPath || string.IsNullOrWhiteSpace(rawPath))
+        {
+            return;
+        }
+
+        await ConfirmAndDeleteStoragePathAsync(rawPath, sizeText: null);
+    }
+
+    private async Task ConfirmAndDeleteStoragePathAsync(string rawPath, string? sizeText)
+    {
+        var targetPath = rawPath.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(targetPath) || (!Directory.Exists(targetPath) && !File.Exists(targetPath)))
+        {
+            ViewModel.StatusMessage = $"Nothing to delete at {rawPath}; it no longer exists.";
+            return;
+        }
+
+        var isDirectory = Directory.Exists(targetPath);
+        var kind = isDirectory ? "folder" : "file";
+
+        if (PathDeletionService.Classify(targetPath) == DeleteRisk.Protected)
+        {
+            await DeleteProtectedPathAsync(targetPath, kind, emptyOnly: false);
+            return;
+        }
+
+        var sizeLine = string.IsNullOrWhiteSpace(sizeText) || sizeText == "-" ? string.Empty : $"\n\nSize: {sizeText}";
+        var permanentCheckBox = new CheckBox
+        {
+            Content = "Delete permanently (fast, frees disk space immediately)",
+            IsChecked = false
+        };
+        var explanationText = new TextBlock
+        {
+            Text = $"{targetPath}{sizeLine}\n\nBy default, it moves to the Recycle Bin so it can still be restored.",
+            TextWrapping = TextWrapping.Wrap,
+            IsTextSelectionEnabled = true
+        };
+        var body = new StackPanel { Spacing = 10 };
+        body.Children.Add(explanationText);
+        body.Children.Add(permanentCheckBox);
+
+        var result = await ShowConfirmationDialogAsync(() =>
+        {
+            var dialog = new ContentDialog
+            {
+                Title = $"Delete this {kind}?",
+                Content = body,
+                PrimaryButtonText = "Delete",
+                CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot
+            };
+
+            void UpdateDeleteLabel()
+            {
+                var isPermanent = permanentCheckBox.IsChecked == true;
+                dialog.PrimaryButtonText = isPermanent ? "Delete permanently" : "Delete";
+                explanationText.Text = isPermanent
+                    ? $"{targetPath}{sizeLine}\n\nPermanent fast delete skips the Recycle Bin and frees disk space right away. This cannot be undone."
+                    : $"{targetPath}{sizeLine}\n\nBy default, it moves to the Recycle Bin so it can still be restored.";
+            }
+
+            permanentCheckBox.Checked += (_, _) => UpdateDeleteLabel();
+            permanentCheckBox.Unchecked += (_, _) => UpdateDeleteLabel();
+            return dialog;
+        });
+
+        if (result != ContentDialogResult.Primary)
+        {
+            return;
+        }
+
+        await ViewModel.DeleteStoragePathAsync(
+            targetPath,
+            allowProtected: false,
+            CancellationToken.None,
+            permanent: permanentCheckBox.IsChecked == true);
+    }
+
+    /// <summary>
+    /// A system file or folder is never deleted or emptied on one click. It needs the app to run as administrator
+    /// and an explicit typed DELETE confirmation in the dialog.
+    /// </summary>
+    private async Task DeleteProtectedPathAsync(string targetPath, string kind, bool emptyOnly)
+    {
+        var verb = emptyOnly ? "empty" : "delete";
+        var actionTitle = emptyOnly ? $"Empty this system {kind}?" : $"Delete this system {kind}?";
+        var primaryText = emptyOnly ? "Empty permanently" : "Delete permanently";
+
+        if (!PathDeletionService.IsElevated)
+        {
+            await ShowConfirmationDialogAsync(() => new ContentDialog
+            {
+                Title = "Administrator rights required",
+                Content = $"{targetPath} is a protected system {kind}. DevTools will not {verb} it without administrator rights.\n\n" +
+                          "Close DevTools and open it from the administrator shortcut, then try again.",
+                PrimaryButtonText = "OK",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = XamlRoot
+            });
+            return;
+        }
+
+        var confirmationBox = new TextBox { PlaceholderText = "Type DELETE" };
+        var dialog = new ContentDialog
+        {
+            Title = actionTitle,
+            Content = new StackPanel
+            {
+                Spacing = 10,
+                Children =
+                {
+                    new TextBlock
+                    {
+                        Text = $"{targetPath}\n\nThis is a protected system location. Changes are permanent, not moved to the " +
+                               "Recycle Bin, and Windows may stop working correctly.\n\nType DELETE to allow it.",
+                        TextWrapping = TextWrapping.Wrap
+                    },
+                    confirmationBox
+                }
+            },
+            PrimaryButtonText = primaryText,
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot
+        };
+
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            if (!string.Equals(confirmationBox.Text.Trim(), "DELETE", StringComparison.Ordinal))
+            {
+                args.Cancel = true;
+                confirmationBox.Header = "Type DELETE exactly to allow this.";
+            }
+        };
+
+        var result = await ShowConfirmationDialogAsync(() => dialog);
+        if (result != ContentDialogResult.Primary)
+        {
+            return;
+        }
+
+        if (emptyOnly)
+        {
+            await ViewModel.EmptyStorageFolderAsync(targetPath, allowProtected: true, CancellationToken.None);
+        }
+        else
+        {
+            await ViewModel.DeleteStoragePathAsync(targetPath, allowProtected: true, CancellationToken.None);
+        }
+    }
+
+    private void SelectDiskUsageEntry_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: DiskUsageEntry entry })
+        {
+            ViewModel.SelectStorageEntry(entry);
+        }
+    }
+
+    private void SelectBiggestFile_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: BiggestFileEntry file })
+        {
+            ViewModel.SelectBiggestFile(file);
+        }
+    }
+
+    private void BrowseSelectedStorage_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string path } && !string.IsNullOrWhiteSpace(path))
+        {
+            _ = ViewModel.BrowseFolderAsync(path);
+        }
+    }
+
+    private void SelectOpenPullRequest_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: OpenPullRequestItem item })
+        {
+            ViewModel.SelectOpenPullRequest(item);
+        }
+    }
+
+    private void SelectWorktree_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: WorktreeItem item })
+        {
+            ViewModel.SelectWorktree(item);
+        }
+    }
+
+    private void SelectProject_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ProjectCleanItem item })
+        {
+            ViewModel.SelectProject(item);
+        }
+    }
+
+    private void CopyText_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: string text } || string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        var package = new DataPackage();
+        package.SetText(text);
+        Clipboard.SetContent(package);
+        ViewModel.StatusMessage = $"Copied: {text}";
     }
 
     private static void ApplyTabButtonState(Button button, bool isActive)
@@ -1745,40 +2107,34 @@ public sealed partial class MainPage : Page
 
         if (!DiskUsageEntry.IsClearableDirectory(targetPath))
         {
-            ViewModel.StatusMessage = $"Cleanup is disabled for {targetPath}.";
+            ViewModel.StatusMessage = $"Empty Folder is disabled for {targetPath}.";
             return;
         }
 
-        var dialog = new ContentDialog
+        if (PathDeletionService.Classify(targetPath) == DeleteRisk.Protected)
         {
-            Title = "Clear Folder Contents?",
-            Content = $"Delete everything inside this folder and keep the folder itself?\n\n{targetPath}",
-            PrimaryButtonText = "Clear Folder",
+            await DeleteProtectedPathAsync(targetPath, "folder", emptyOnly: true);
+            return;
+        }
+
+        var result = await ShowConfirmationDialogAsync(() => new ContentDialog
+        {
+            Title = "Empty Folder Contents?",
+            Content = $"Permanently delete everything inside this folder and keep the folder itself?\n\n{targetPath}",
+            PrimaryButtonText = "Empty Folder",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = XamlRoot
-        };
-
-        var result = await dialog.ShowAsync();
+        });
         if (result != ContentDialogResult.Primary)
         {
             return;
         }
 
-        try
+        var (outcome, _) = await ViewModel.EmptyStorageFolderAsync(targetPath, allowProtected: false, CancellationToken.None);
+        if (outcome == DeleteOutcome.Deleted && ViewModel.IsDiskUsageVisible)
         {
-            await Task.Run(() => ClearDirectoryContents(targetPath));
-            ViewModel.StatusMessage = $"Cleared folder contents: {targetPath}";
-
-            if (ViewModel.IsDiskUsageVisible)
-            {
-                await ViewModel.RefreshDiskUsageAsync(CancellationToken.None);
-            }
-        }
-        catch (Exception ex)
-        {
-            AppLog.Error($"ClearFolder_Click failed for {targetPath}.", ex);
-            ViewModel.StatusMessage = ex.Message;
+            await ViewModel.RefreshDiskUsageAsync(CancellationToken.None);
         }
     }
 
@@ -1796,14 +2152,5 @@ public sealed partial class MainPage : Page
         }
 
         return null;
-    }
-
-    private static void ClearDirectoryContents(string directoryPath)
-    {
-        var outcome = FastPathDeleter.Delete(directoryPath, keepRoot: true);
-        if (outcome.Skipped > 0 && Directory.EnumerateFileSystemEntries(directoryPath).Any())
-        {
-            throw new IOException($"Cleared {outcome.FilesDeleted:N0} file(s), but {outcome.Skipped:N0} locked item(s) could not be removed.");
-        }
     }
 }

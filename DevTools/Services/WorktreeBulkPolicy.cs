@@ -25,7 +25,9 @@ public sealed record WorktreeBulkCandidate(
     int DirtyCount,
     bool IsAppManaged,
     bool IsAnalyzing,
-    long SizeBytes)
+    long SizeBytes,
+    bool IsStatusKnown = true,
+    bool IsSizeKnown = true)
 {
     public string DisplayLabel => IsDetached ? $"{RepositoryName} (detached)" : $"{RepositoryName} / {Branch}";
 }
@@ -68,10 +70,12 @@ public sealed record WorktreeBulkPlan(
         var lines = new List<string>();
         if (SafeItems.Count > 0)
         {
-            lines.Add($"Safe to remove: {SafeItems.Count} worktree(s) ({CleanupRules.FormatBytes(SafeBytes)})");
+            var safeSizeSuffix = FormatPlanBytesSuffix(SafeItems, SafeBytes);
+            lines.Add($"Safe to remove: {SafeItems.Count} worktree(s){safeSizeSuffix}");
             foreach (var item in SafeItems.Take(12))
             {
-                lines.Add($"  [Safe] {item.DisplayLabel} ({CleanupRules.FormatBytes(item.SizeBytes)}) - {item.Path}");
+                var itemSize = item.IsSizeKnown || item.SizeBytes > 0 ? $" ({CleanupRules.FormatBytes(item.SizeBytes)})" : string.Empty;
+                lines.Add($"  [Safe] {item.DisplayLabel}{itemSize} - {item.Path}");
             }
 
             if (SafeItems.Count > 12)
@@ -87,9 +91,10 @@ public sealed record WorktreeBulkPlan(
                 lines.Add(string.Empty);
             }
 
+            var approvalSizeSuffix = FormatPlanBytesSuffix(ApprovalRequiredItems.Select(e => e.Item), ApprovalRequiredBytes);
             lines.Add(includeApprovalRequired
-                ? $"Requires explicit approval ({ApprovalRequiredItems.Count}, {CleanupRules.FormatBytes(ApprovalRequiredBytes)}):"
-                : $"Blocked without explicit approval ({ApprovalRequiredItems.Count}, {CleanupRules.FormatBytes(ApprovalRequiredBytes)}):");
+                ? $"Requires explicit approval ({ApprovalRequiredItems.Count}{approvalSizeSuffix}):"
+                : $"Blocked without explicit approval ({ApprovalRequiredItems.Count}{approvalSizeSuffix}):");
             foreach (var blocked in ApprovalRequiredItems.Take(12))
             {
                 lines.Add($"  [Approval needed] {blocked.Item.DisplayLabel}: {blocked.Reason} - {blocked.Item.Path}");
@@ -112,6 +117,19 @@ public sealed record WorktreeBulkPlan(
         }
 
         return string.Join(Environment.NewLine, lines);
+    }
+
+    private static string FormatPlanBytesSuffix(IEnumerable<WorktreeBulkCandidate> items, long totalBytes)
+    {
+        var anyUnknown = items.Any(item => !item.IsMissing && !item.IsSizeKnown);
+        if (totalBytes <= 0 && anyUnknown)
+        {
+            return string.Empty;
+        }
+
+        return anyUnknown
+            ? $" ({CleanupRules.FormatBytes(totalBytes)}+)"
+            : $" ({CleanupRules.FormatBytes(totalBytes)})";
     }
 }
 
@@ -149,7 +167,11 @@ public static class WorktreeBulkPolicy
         }
 
         var reasons = new List<string>();
-        if (item.IsDirty)
+        if (!item.IsStatusKnown)
+        {
+            reasons.Add("git status could not be verified");
+        }
+        else if (item.IsDirty)
         {
             reasons.Add($"{item.DirtyCount} uncommitted file(s)");
         }

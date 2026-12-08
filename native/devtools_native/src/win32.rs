@@ -12,6 +12,8 @@ pub type LPWSTR = *mut u16;
 pub type LPVOID = *mut c_void;
 pub type LPCVOID = *const c_void;
 pub type ULONG = u32;
+pub type USHORT = u16;
+pub type NTSTATUS = i32;
 pub type ULONGLONG = u64;
 pub type LONGLONG = i64;
 pub type LARGE_INTEGER = i64;
@@ -20,6 +22,8 @@ pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
 pub const GENERIC_READ: DWORD = 0x8000_0000;
 pub const DELETE: DWORD = 0x0001_0000;
+pub const SYNCHRONIZE: DWORD = 0x0010_0000;
+pub const FILE_LIST_DIRECTORY: DWORD = 0x0000_0001;
 pub const FILE_READ_ATTRIBUTES: DWORD = 0x0000_0080;
 
 pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
@@ -52,12 +56,70 @@ pub const FILE_DISPOSITION_FLAG_DELETE: DWORD = 0x0000_0001;
 pub const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: DWORD = 0x0000_0002;
 pub const FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE: DWORD = 0x0000_0010;
 
+// NT native filesystem constants
+pub const OBJ_CASE_INSENSITIVE: ULONG = 0x0000_0040;
+pub const FILE_DIRECTORY_FILE: ULONG = 0x0000_0001;
+pub const FILE_SYNCHRONOUS_IO_NONALERT: ULONG = 0x0000_0020;
+pub const FILE_NON_DIRECTORY_FILE: ULONG = 0x0000_0040;
+pub const FILE_OPEN_FOR_BACKUP_INTENT: ULONG = 0x0000_4000;
+pub const FILE_OPEN_REPARSE_POINT: ULONG = 0x0020_0000;
+pub const FILE_OPEN_NO_RECALL: ULONG = 0x0040_0000;
+
+pub const FILE_DIRECTORY_INFORMATION_CLASS: ULONG = 1;
+pub const FILE_DISPOSITION_INFORMATION_EX_CLASS: ULONG = 64;
+
+pub const STATUS_NO_MORE_FILES: NTSTATUS = 0x8000_0006u32 as i32;
+pub const STATUS_ACCESS_DENIED: NTSTATUS = 0xC000_0022u32 as i32;
+pub const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = 0xC000_0034u32 as i32;
+pub const STATUS_OBJECT_PATH_NOT_FOUND: NTSTATUS = 0xC000_003Au32 as i32;
+pub const STATUS_SHARING_VIOLATION: NTSTATUS = 0xC000_0043u32 as i32;
+pub const STATUS_DELETE_PENDING: NTSTATUS = 0xC000_0056u32 as i32;
+pub const STATUS_DIRECTORY_NOT_EMPTY: NTSTATUS = 0xC000_0101u32 as i32;
+
 pub const ERROR_FILE_NOT_FOUND: DWORD = 2;
 pub const ERROR_PATH_NOT_FOUND: DWORD = 3;
 pub const ERROR_ACCESS_DENIED: DWORD = 5;
 pub const ERROR_NO_MORE_FILES: DWORD = 18;
 pub const ERROR_SHARING_VIOLATION: DWORD = 32;
 pub const ERROR_DIR_NOT_EMPTY: DWORD = 145;
+
+#[repr(C)]
+pub struct UNICODE_STRING {
+    pub Length: USHORT,
+    pub MaximumLength: USHORT,
+    pub Buffer: *mut u16,
+}
+
+#[repr(C)]
+pub struct OBJECT_ATTRIBUTES {
+    pub Length: ULONG,
+    pub RootDirectory: HANDLE,
+    pub ObjectName: *mut UNICODE_STRING,
+    pub Attributes: ULONG,
+    pub SecurityDescriptor: LPVOID,
+    pub SecurityQualityOfService: LPVOID,
+}
+
+#[repr(C)]
+pub struct IO_STATUS_BLOCK {
+    pub Status: isize,
+    pub Information: usize,
+}
+
+#[repr(C)]
+pub struct FILE_DIRECTORY_INFORMATION {
+    pub NextEntryOffset: ULONG,
+    pub FileIndex: ULONG,
+    pub CreationTime: i64,
+    pub LastAccessTime: i64,
+    pub LastWriteTime: i64,
+    pub ChangeTime: i64,
+    pub EndOfFile: i64,
+    pub AllocationSize: i64,
+    pub FileAttributes: ULONG,
+    pub FileNameLength: ULONG,
+    pub FileName: [u16; 1],
+}
 
 #[repr(C)]
 pub struct FILETIME {
@@ -144,6 +206,100 @@ extern "system" {
     ) -> BOOL;
 
     pub fn GetLastError() -> DWORD;
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    pub fn NtOpenFile(
+        FileHandle: *mut HANDLE,
+        DesiredAccess: DWORD,
+        ObjectAttributes: *mut OBJECT_ATTRIBUTES,
+        IoStatusBlock: *mut IO_STATUS_BLOCK,
+        ShareAccess: ULONG,
+        OpenOptions: ULONG,
+    ) -> NTSTATUS;
+
+    pub fn NtClose(Handle: HANDLE) -> NTSTATUS;
+
+    pub fn NtQueryDirectoryFile(
+        FileHandle: HANDLE,
+        Event: HANDLE,
+        ApcRoutine: LPVOID,
+        ApcContext: LPVOID,
+        IoStatusBlock: *mut IO_STATUS_BLOCK,
+        FileInformation: LPVOID,
+        Length: ULONG,
+        FileInformationClass: ULONG,
+        ReturnSingleEntry: u8,
+        FileName: *mut UNICODE_STRING,
+        RestartScan: u8,
+    ) -> NTSTATUS;
+
+    pub fn NtSetInformationFile(
+        FileHandle: HANDLE,
+        IoStatusBlock: *mut IO_STATUS_BLOCK,
+        FileInformation: LPCVOID,
+        Length: ULONG,
+        FileInformationClass: ULONG,
+    ) -> NTSTATUS;
+
+    pub fn RtlNtStatusToDosError(Status: NTSTATUS) -> ULONG;
+}
+
+/// Converts a Rust UTF-16 slice (no trailing NUL) to an NT namespace path (`\??\C:\...` or `\??\UNC\...`)
+/// WITHOUT trailing NUL (suitable for `UNICODE_STRING`).
+pub fn to_nt_path(path_utf16: &[u16]) -> Vec<u16> {
+    let mut slice = path_utf16;
+    while slice.len() > 3
+        && (slice[slice.len() - 1] == b'\\' as u16 || slice[slice.len() - 1] == b'/' as u16)
+    {
+        slice = &slice[..slice.len() - 1];
+    }
+
+    let mut out = Vec::with_capacity(slice.len() + 8);
+    if slice.len() >= 4
+        && slice[0] == b'\\' as u16
+        && slice[1] == b'?' as u16
+        && slice[2] == b'?' as u16
+        && slice[3] == b'\\' as u16
+    {
+        // Already `\??\...`
+        for &ch in slice {
+            out.push(if ch == b'/' as u16 { b'\\' as u16 } else { ch });
+        }
+        return out;
+    }
+
+    if slice.len() >= 4
+        && slice[0] == b'\\' as u16
+        && slice[1] == b'\\' as u16
+        && (slice[2] == b'?' as u16 || slice[2] == b'.' as u16)
+        && slice[3] == b'\\' as u16
+    {
+        // `\\?\C:\...` -> `\??\C:\...`
+        out.extend_from_slice(&[b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16]);
+        slice = &slice[4..];
+    } else if slice.len() >= 2 && slice[0] == b'\\' as u16 && slice[1] == b'\\' as u16 {
+        // UNC `\\server\share` -> `\??\UNC\server\share`
+        out.extend_from_slice(&[
+            b'\\' as u16,
+            b'?' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            b'\\' as u16,
+        ]);
+        slice = &slice[2..];
+    } else {
+        out.extend_from_slice(&[b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16]);
+    }
+
+    for &ch in slice {
+        out.push(if ch == b'/' as u16 { b'\\' as u16 } else { ch });
+    }
+    out
 }
 
 /// Converts a Rust UTF-16 slice (no trailing NUL) to a `\\?\` extended-length NUL-terminated path.

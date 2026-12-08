@@ -8,7 +8,10 @@ namespace DevTools.Services.FolderSizes;
 
 internal readonly record struct FolderFile(string Name, string Path, long Bytes);
 
-internal sealed record FolderPreview(IReadOnlyList<string> FolderNames, bool HasMore);
+internal sealed record FolderPreview(
+    IReadOnlyList<string> FolderNames,
+    bool HasMore,
+    IReadOnlyDictionary<string, DateTime>? LastWriteTimesUtc = null);
 
 internal sealed record FolderFileSnapshot(IReadOnlyList<FolderFile> Files, long TotalBytes, long FileCount)
 {
@@ -161,13 +164,15 @@ internal static class FolderFileListing
         return ScanResources.ReadSeekPenalty(volume) is false ? readers : 1;
     }
 
-    internal static FolderPreview? ReadChildFolders(string folder, int limit, CancellationToken cancellationToken)
+    internal static FolderPreview? ReadChildFolders(string folder, int limit, CancellationToken cancellationToken,
+        bool includeSystemFolders = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
 
         using var errorMode = WindowsVolumePaths.SuppressCriticalErrors();
         var names = new List<string>(limit);
+        var lastWriteTimes = new Dictionary<string, DateTime>(limit, StringComparer.OrdinalIgnoreCase);
         var hasMore = false;
         try
         {
@@ -176,16 +181,27 @@ internal static class FolderFileListing
                 return null;
             }
 
-            var entries = new FileSystemEnumerable<string>(
-                folder, static (ref FileSystemEntry entry) => entry.FileName.ToString(), ListingOptions)
+            var entries = new FileSystemEnumerable<(string Name, DateTime LastWriteUtc)>(
+                folder, static (ref FileSystemEntry entry) => (entry.FileName.ToString(), entry.LastWriteTimeUtc.UtcDateTime), ListingOptions)
             {
                 ShouldIncludePredicate = (ref FileSystemEntry entry) =>
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    return entry.IsDirectory && (entry.Attributes & System.IO.FileAttributes.ReparsePoint) == 0;
+                    if (!entry.IsDirectory || (entry.Attributes & System.IO.FileAttributes.ReparsePoint) != 0)
+                    {
+                        return false;
+                    }
+
+                    if (!includeSystemFolders &&
+                        SystemPathFilter.IsSystemFolder(Path.Join(folder, entry.FileName.ToString()), entry.Attributes))
+                    {
+                        return false;
+                    }
+
+                    return true;
                 }
             };
-            foreach (var name in entries)
+            foreach (var entry in entries)
             {
                 if (names.Count == limit)
                 {
@@ -193,7 +209,11 @@ internal static class FolderFileListing
                     break;
                 }
 
-                names.Add(name);
+                names.Add(entry.Name);
+                if (entry.LastWriteUtc > DateTime.UnixEpoch)
+                {
+                    lastWriteTimes[entry.Name] = entry.LastWriteUtc;
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
@@ -202,7 +222,7 @@ internal static class FolderFileListing
         }
 
         names.Sort(StringComparer.OrdinalIgnoreCase);
-        return new FolderPreview(names, hasMore);
+        return new FolderPreview(names, hasMore, lastWriteTimes);
     }
 
     internal static long? ReadExactPreviewSize(string folder, int directoryLimit, int entryLimit,
@@ -310,7 +330,8 @@ internal static class FolderFileListing
                 var bytes = Math.Max(0, entry.Length);
                 totalBytes = checked(totalBytes + bytes);
                 fileCount++;
-                if (!includeSystemFiles && (entry.Attributes & System.IO.FileAttributes.System) != 0)
+                if (!includeSystemFiles &&
+                    SystemPathFilter.IsSystemFile(Path.Join(folder, entry.FileName.ToString()), entry.Attributes))
                 {
                     return false;
                 }

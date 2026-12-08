@@ -26,10 +26,27 @@ public sealed class DiskUsageSection : ObservableObject
 
     public ObservableCollection<DiskUsageEntry> Entries { get; }
 
+    public bool HasEntries => Entries.Count > 0;
+
+    public bool IsPending => Entries.Count == 0;
+
     public bool IsExpanded
     {
         get => _isExpanded;
         set => SetProperty(ref _isExpanded, value);
+    }
+
+    public static bool ShouldAutoExpandByDefault(string title)
+    {
+        const string prefix = "Largest Folders - ";
+        if (!title.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var root = title[prefix.Length..].Trim();
+        // Keep unmounted recovery/EFI GUID volumes (\\?\Volume{...}\) collapsed by default.
+        return root.Length >= 2 && char.IsLetter(root[0]) && root[1] == ':';
     }
 
     public void UpdateFrom(DiskUsageSection source)
@@ -70,6 +87,7 @@ public sealed class DiskUsageSection : ObservableObject
 
     private void SynchronizeEntries(IReadOnlyList<DiskUsageEntry> incomingEntries)
     {
+        var hadEntries = Entries.Count > 0;
         var desiredEntries = incomingEntries
             .GroupBy(entry => entry.Path, StringComparer.Ordinal)
             .Select(group => group.First())
@@ -100,6 +118,12 @@ public sealed class DiskUsageSection : ObservableObject
             {
                 Entries.RemoveAt(i);
             }
+        }
+
+        if (hadEntries != (Entries.Count > 0))
+        {
+            RaisePropertyChanged(nameof(HasEntries));
+            RaisePropertyChanged(nameof(IsPending));
         }
     }
 

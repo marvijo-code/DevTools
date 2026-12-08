@@ -26,13 +26,14 @@ public sealed class FolderBrowserRow
         bool canExpand,
         bool isExpanded,
         bool isFile,
-        long? scannedBytes = null)
+        long? scannedBytes = null,
+        bool canDeleteFile = false)
     {
         Name = name;
         Path = path;
         SizeBytes = sizeBytes;
         ScannedBytes = sizeBytes.HasValue ? null : scannedBytes;
-        SizeText = (sizeBytes ?? ScannedBytes) is long bytes ? ByteFormatter.Format(bytes) : "—";
+        SizeText = (sizeBytes ?? ScannedBytes) is long bytes ? ByteFormatter.Format(bytes) : "-";
         DetailText = detail;
         SharePercent = sharePercent;
         Depth = depth;
@@ -41,6 +42,9 @@ public sealed class FolderBrowserRow
         CanExpand = canExpand;
         IsExpanded = isExpanded;
         IsFile = isFile;
+        CanDeleteFile = isFile && canDeleteFile;
+        CanDelete = CanDeleteFile || (!isFile && canOpen && Models.DiskUsageEntry.IsDeletablePath(path));
+        CanEmptyFolder = !isFile && canOpen && Models.DiskUsageEntry.IsClearableDirectory(path);
         ExpandGlyph = canExpand ? (isExpanded ? "" : "") : string.Empty;
     }
 
@@ -76,6 +80,12 @@ public sealed class FolderBrowserRow
 
     public bool IsFile { get; }
 
+    public bool CanDeleteFile { get; }
+
+    public bool CanDelete { get; }
+
+    public bool CanEmptyFolder { get; }
+
     /// <summary>Segoe Fluent chevron: down when expanded, right when collapsed, empty when not expandable.</summary>
     public string ExpandGlyph { get; }
 
@@ -83,10 +93,35 @@ public sealed class FolderBrowserRow
         ? Microsoft.UI.Xaml.Visibility.Visible
         : Microsoft.UI.Xaml.Visibility.Collapsed;
 
+    public Microsoft.UI.Xaml.Visibility FileIconVisibility => CanDeleteFile
+        ? Microsoft.UI.Xaml.Visibility.Visible
+        : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+    public Microsoft.UI.Xaml.Visibility FolderLinkVisibility => CanOpen
+        ? Microsoft.UI.Xaml.Visibility.Visible
+        : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+    public Microsoft.UI.Xaml.Visibility PlainNameVisibility => CanOpen
+        ? Microsoft.UI.Xaml.Visibility.Collapsed
+        : Microsoft.UI.Xaml.Visibility.Visible;
+
+    public Microsoft.UI.Xaml.Visibility DeleteFileVisibility => CanDeleteFile
+        ? Microsoft.UI.Xaml.Visibility.Visible
+        : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+    public Microsoft.UI.Xaml.Visibility DeleteVisibility => CanDelete
+        ? Microsoft.UI.Xaml.Visibility.Visible
+        : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+    public Microsoft.UI.Xaml.Visibility EmptyFolderVisibility => CanEmptyFolder
+        ? Microsoft.UI.Xaml.Visibility.Visible
+        : Microsoft.UI.Xaml.Visibility.Collapsed;
+
     internal bool HasSamePresentation(FolderBrowserRow other) =>
         SizeBytes == other.SizeBytes && ScannedBytes == other.ScannedBytes && SharePercent == other.SharePercent && Depth == other.Depth &&
         CanOpen == other.CanOpen && CanExpand == other.CanExpand && IsExpanded == other.IsExpanded &&
-        IsFile == other.IsFile && Name == other.Name && Path == other.Path &&
+        IsFile == other.IsFile && CanDeleteFile == other.CanDeleteFile && CanDelete == other.CanDelete &&
+        CanEmptyFolder == other.CanEmptyFolder && Name == other.Name && Path == other.Path &&
         SizeText == other.SizeText && DetailText == other.DetailText;
 }
 
@@ -107,9 +142,13 @@ public sealed partial class MainViewModel
     private readonly Dictionary<string, CompletedFolderSize> _folderBrowserCompletedSizes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ParallelFolderWalker.LogicalFolderWalk> _folderBrowserLiveWalks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _folderBrowserQuickSizes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, FolderFileSnapshot?> _folderBrowserPreviewFiles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _folderBrowserPreviewFilesLoading = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _folderBrowserDeletedFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<int, FolderFileSnapshot?> _folderBrowserFiles = [];
     private readonly HashSet<int> _folderBrowserFilesLoading = [];
     private readonly OrderedDictionary<int, FolderFileSnapshot> _recentFolderBrowserFiles = new();
+    private IReadOnlyList<string> _allFolderBrowserDriveRoots = [];
     private OrderedDictionary<(int Node, bool Allocation), FolderBrowserLayout>? _folderBrowserLayouts;
     private FolderTree? _folderBrowserFileTree;
     private FolderPreview? _folderBrowserPreview;
@@ -123,6 +162,7 @@ public sealed partial class MainViewModel
     private bool _folderBrowserShowSystemFiles;
     private bool _folderBrowserPreviewUsesAllocation;
     private CancellationTokenSource? _folderBrowserFileLoadCts;
+    private CancellationTokenSource? _folderBrowserPreviewFileLoadCts;
     private CancellationTokenSource? _folderBrowserClickCts;
 
 
@@ -182,10 +222,37 @@ public sealed partial class MainViewModel
         get => _folderBrowserShowSystemFiles;
         set
         {
-            if (SetProperty(ref _folderBrowserShowSystemFiles, value) && _folderBrowserFileTree is { } tree)
+            if (!SetProperty(ref _folderBrowserShowSystemFiles, value))
+            {
+                return;
+            }
+
+            RebuildVisibleFolderBrowserDrives();
+            CancelPreviewFileLoads();
+
+            if (!value && !string.IsNullOrEmpty(_folderBrowserPath))
+            {
+                var currentRoot = Path.GetPathRoot(_folderBrowserPath);
+                if (currentRoot is not null && _diskUsageAnalyzer.IsHiddenSystemVolume(currentRoot) &&
+                    _folderBrowserDrives.Count > 0)
+                {
+                    _ = BrowseFolderAsync(_folderBrowserDrives[0].Path);
+                    return;
+                }
+            }
+
+            if (_folderBrowserFileTree is { } tree)
             {
                 ResetFolderBrowserCaches(tree);
                 RebuildFolderBrowserRows();
+            }
+            else if (!string.IsNullOrEmpty(_folderBrowserPath))
+            {
+                _folderBrowserFileLoadCts?.Cancel();
+                _folderBrowserFileLoadCts?.Dispose();
+                _folderBrowserFileLoadCts = new CancellationTokenSource();
+                _ = LoadFolderBrowserPreviewAsync(_folderBrowserPath, FolderBrowserUseAllocation, _folderBrowserFileLoadCts.Token);
+                RebuildFolderBrowserPreview();
             }
         }
     }
@@ -247,6 +314,11 @@ public sealed partial class MainViewModel
         RaisePropertyChanged(nameof(FolderBrowserPath));
         RaisePropertyChanged(nameof(FolderBrowserSummary));
         RaisePropertyChanged(nameof(CanFolderBrowserGoUp));
+        RaisePropertyChanged(nameof(StorageContextActiveFolderText));
+        if (_activeTab == MainContentTab.DiskUsage && _selectedStorageItem is null)
+        {
+            RaisePropertyChanged(nameof(ContextPaneSubtitle));
+        }
 
         RebuildFolderBrowserRows(tree, node);
     }
@@ -261,6 +333,9 @@ public sealed partial class MainViewModel
         {
             return;
         }
+
+        RecordFolderAccess(path);
+        SelectStoragePathContext(path, "Folder");
 
         _folderBrowserClickCts?.Cancel();
         var measureAllocation = FolderBrowserUseAllocation;
@@ -350,6 +425,9 @@ public sealed partial class MainViewModel
             return;
         }
 
+        RecordFolderAccess(path);
+        SelectStoragePathContext(path, "Folder");
+
         if (!_folderBrowserExpanded.Remove(path))
         {
             _folderBrowserExpanded.Add(path);
@@ -373,30 +451,24 @@ public sealed partial class MainViewModel
             return;
         }
 
-        var drives = roots.Select(root => new FolderBrowserDrive(root, _diskUsageAnalyzer.GetFolderBrowserDriveLabel(root)));
-        if (!drives.SequenceEqual(_folderBrowserDrives))
-        {
-            _folderBrowserDrives.Clear();
-            foreach (var drive in drives)
-            {
-                _folderBrowserDrives.Add(drive);
-            }
-        }
+        _allFolderBrowserDriveRoots = roots;
+        RebuildVisibleFolderBrowserDrives();
 
-        if (roots.Count == 0)
+        var visibleRoots = _folderBrowserDrives.Select(drive => drive.Path).ToArray();
+        if (visibleRoots.Length == 0)
         {
             _folderBrowserClickCts?.Cancel();
             ShowPendingBrowserDrive(string.Empty, scanCompleted);
             return;
         }
 
-        var keepLocation = selectedRoot is not null && roots.Contains(selectedRoot, StringComparer.OrdinalIgnoreCase);
+        var keepLocation = selectedRoot is not null && visibleRoots.Contains(selectedRoot, StringComparer.OrdinalIgnoreCase);
         if (!keepLocation)
         {
             _folderBrowserClickCts?.Cancel();
         }
 
-        var path = keepLocation ? _folderBrowserPath : roots[0];
+        var path = keepLocation ? _folderBrowserPath : visibleRoots[0];
         var driveScanCompleted = scanCompleted || completedRoot is not null;
         var isDriveRoot = string.Equals(path, Path.GetPathRoot(path), StringComparison.OrdinalIgnoreCase);
         if (!driveScanCompleted && isDriveRoot)
@@ -419,6 +491,28 @@ public sealed partial class MainViewModel
         var status = _folderBrowserClickCts is { IsCancellationRequested: false } ? _folderBrowserSummary :
             driveScanCompleted ? $"Folder sizes for {path} are unavailable." : $"Waiting for folder sizes in {path}.";
         ShowFolderBrowserPreview(path, status, showVolumeSummary: false);
+    }
+
+    private void RebuildVisibleFolderBrowserDrives()
+    {
+        var includeHidden = FolderBrowserShowSystemFiles;
+        var filteredRoots = _allFolderBrowserDriveRoots
+            .Where(root => includeHidden || !_diskUsageAnalyzer.IsHiddenSystemVolume(root))
+            .ToList();
+        if (filteredRoots.Count == 0 && _allFolderBrowserDriveRoots.Count > 0)
+        {
+            filteredRoots.AddRange(_allFolderBrowserDriveRoots);
+        }
+
+        var drives = filteredRoots.Select(root => new FolderBrowserDrive(root, _diskUsageAnalyzer.GetFolderBrowserDriveLabel(root))).ToList();
+        if (!drives.SequenceEqual(_folderBrowserDrives))
+        {
+            _folderBrowserDrives.Clear();
+            foreach (var drive in drives)
+            {
+                _folderBrowserDrives.Add(drive);
+            }
+        }
     }
 
     private void ShowPendingBrowserDrive(string path, bool scanCompleted = false)
@@ -460,6 +554,11 @@ public sealed partial class MainViewModel
         RaisePropertyChanged(nameof(FolderBrowserPath));
         RaisePropertyChanged(nameof(FolderBrowserSummary));
         RaisePropertyChanged(nameof(CanFolderBrowserGoUp));
+        RaisePropertyChanged(nameof(StorageContextActiveFolderText));
+        if (_activeTab == MainContentTab.DiskUsage && _selectedStorageItem is null)
+        {
+            RaisePropertyChanged(nameof(ContextPaneSubtitle));
+        }
 
         if (!keepPreview && path.Length > 0)
         {
@@ -474,8 +573,9 @@ public sealed partial class MainViewModel
         var started = Stopwatch.GetTimestamp();
         try
         {
+            var includeSystem = FolderBrowserShowSystemFiles;
             var preview = await Task.Run(
-                () => FolderFileListing.ReadChildFolders(path, FolderBrowserMaxRows, cancellationToken), cancellationToken);
+                () => FolderFileListing.ReadChildFolders(path, FolderBrowserMaxRows, cancellationToken, includeSystem), cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             if (preview is null)
             {
@@ -486,7 +586,7 @@ public sealed partial class MainViewModel
             RebuildFolderBrowserPreview();
             if (!useAllocation && preview.FolderNames.Count > 0)
             {
-                await LoadFolderPreviewSizesAsync(path, preview.FolderNames, started, cancellationToken);
+                await LoadFolderPreviewSizesAsync(path, preview.FolderNames, preview.LastWriteTimesUtc, started, cancellationToken);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -498,8 +598,8 @@ public sealed partial class MainViewModel
         }
     }
 
-    private Task LoadFolderPreviewSizesAsync(string parentPath, IReadOnlyList<string> names, long started,
-        CancellationToken cancellationToken)
+    private Task LoadFolderPreviewSizesAsync(string parentPath, IReadOnlyList<string> names,
+        IReadOnlyDictionary<string, DateTime>? lastWriteTimesUtc, long started, CancellationToken cancellationToken)
     {
         var firstNonzeroSize = true;
         IProgress<(string Path, long Bytes)> progress = new Progress<(string Path, long Bytes)>(value =>
@@ -521,10 +621,12 @@ public sealed partial class MainViewModel
 
         return Task.Run(() =>
         {
-            var count = Math.Min(names.Count, FolderBrowserPreviewSizeLimit);
+            // Size frequently accessed, recently modified, and hot user/dev folders first.
+            var prioritized = FolderPriorityRanker.Shared.OrderChildNames(parentPath, names, lastWriteTimesUtc);
+            var count = Math.Min(prioritized.Count, FolderBrowserPreviewSizeLimit);
             for (var index = 0; index < count; index++)
             {
-                var path = Path.Join(parentPath, names[index]);
+                var path = Path.Join(parentPath, prioritized[index]);
                 var size = FolderFileListing.ReadExactPreviewSize(path, FolderBrowserPreviewDirectoryLimit,
                     FolderBrowserPreviewEntryLimit, cancellationToken);
                 if (size is { } measured)
@@ -542,33 +644,80 @@ public sealed partial class MainViewModel
             return;
         }
 
+        var includeSystem = FolderBrowserShowSystemFiles;
         var driveRoot = Path.GetPathRoot(_folderBrowserPath);
         var live = !FolderBrowserUseAllocation && driveRoot is not null &&
             _folderBrowserLiveWalks.TryGetValue(driveRoot, out var walk)
             ? walk.Capture(_folderBrowserPath, preview.FolderNames, _folderBrowserExpanded,
-                _folderBrowserQuickSizes, FolderBrowserMaxRows)
+                _folderBrowserQuickSizes, FolderBrowserMaxRows, includeSystem)
             : null;
 
-        var rows = new List<FolderBrowserRow>(live?.Rows.Count ?? preview.FolderNames.Count);
+        var pendingFileFolders = new List<string>();
+        var rows = new List<FolderBrowserRow>((live?.Rows.Count ?? preview.FolderNames.Count) + 8);
         if (live is not null)
         {
+            // Insert direct files for each expanded folder right beneath its child folders (or alone when it has no subfolders).
+            var openExpanded = new Stack<(string Path, int Depth)>();
             foreach (var folder in live.Rows)
             {
-                rows.Add(CreatePreviewFolderRow(folder.Name, folder.Path, folder));
+                while (openExpanded.Count > 0 && openExpanded.Peek().Depth >= folder.Depth)
+                {
+                    var closing = openExpanded.Pop();
+                    AppendPreviewFilesForFolder(closing.Path, closing.Depth + 1, rows, pendingFileFolders, showLoadingPlaceholder: true);
+                }
+
+                if (IsDeletedFolderBrowserPath(folder.Path))
+                {
+                    continue;
+                }
+
+                var row = CreatePreviewFolderRow(folder.Name, folder.Path, folder);
+                rows.Add(row);
+                if (row.IsExpanded)
+                {
+                    openExpanded.Push((row.Path, row.Depth));
+                }
+            }
+
+            while (openExpanded.Count > 0)
+            {
+                var closing = openExpanded.Pop();
+                AppendPreviewFilesForFolder(closing.Path, closing.Depth + 1, rows, pendingFileFolders, showLoadingPlaceholder: true);
             }
         }
         else
         {
+            var folderRows = new List<FolderBrowserRow>(preview.FolderNames.Count);
             foreach (var name in preview.FolderNames)
             {
-                rows.Add(CreatePreviewFolderRow(name, Path.Join(_folderBrowserPath, name)));
+                var childPath = Path.Join(_folderBrowserPath, name);
+                if (IsDeletedFolderBrowserPath(childPath) || (!includeSystem && SystemPathFilter.IsSystemFolder(childPath)))
+                {
+                    continue;
+                }
+
+                folderRows.Add(CreatePreviewFolderRow(name, childPath));
             }
 
-            rows.Sort((left, right) =>
+            folderRows.Sort((left, right) =>
             {
                 var bySize = Nullable.Compare(right.SizeBytes, left.SizeBytes);
                 return bySize != 0 ? bySize : StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name);
             });
+
+            foreach (var row in folderRows)
+            {
+                rows.Add(row);
+                if (row.IsExpanded)
+                {
+                    AppendPreviewFilesForFolder(row.Path, row.Depth + 1, rows, pendingFileFolders, showLoadingPlaceholder: true);
+                }
+            }
+        }
+
+        if (!string.IsNullOrEmpty(_folderBrowserPath) && !FolderBrowserUseAllocation)
+        {
+            AppendPreviewFilesForFolder(_folderBrowserPath, 0, rows, pendingFileFolders, showLoadingPlaceholder: false);
         }
 
         if (live?.HasMore ?? preview.HasMore)
@@ -580,6 +729,139 @@ public sealed partial class MainViewModel
 
         UpdateFolderBrowserRows(rows);
         SetProperty(ref _folderBrowserScannedRootBytes, live?.ScannedBytes ?? 0, nameof(FolderBrowserSummary));
+
+        if (pendingFileFolders.Count > 0)
+        {
+            _folderBrowserPreviewFileLoadCts ??= new CancellationTokenSource();
+            _ = LoadPreviewFolderFilesAsync(pendingFileFolders, _folderBrowserPreviewFileLoadCts.Token);
+        }
+    }
+
+    private void AppendPreviewFilesForFolder(string folderPath, int fileDepth, List<FolderBrowserRow> rows,
+        List<string> pendingFileFolders, bool showLoadingPlaceholder)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath))
+        {
+            return;
+        }
+
+        if (!_folderBrowserPreviewFiles.TryGetValue(folderPath, out var listing))
+        {
+            if (_folderBrowserPreviewFilesLoading.Add(folderPath))
+            {
+                pendingFileFolders.Add(folderPath);
+            }
+
+            if (showLoadingPlaceholder)
+            {
+                rows.Add(new FolderBrowserRow(
+                    "[files in this folder]",
+                    folderPath,
+                    null,
+                    "Loading files...",
+                    0,
+                    fileDepth,
+                    canOpen: false,
+                    canExpand: false,
+                    isExpanded: false,
+                    isFile: true,
+                    canDeleteFile: false));
+            }
+
+            return;
+        }
+
+        if (listing is null)
+        {
+            return;
+        }
+
+        var listedBytes = 0L;
+        var listedCount = 0;
+        foreach (var file in listing.Files)
+        {
+            if (_folderBrowserDeletedFiles.Contains(file.Path))
+            {
+                continue;
+            }
+
+            listedBytes += file.Bytes;
+            listedCount++;
+            rows.Add(new FolderBrowserRow(
+                file.Name,
+                file.Path,
+                file.Bytes,
+                "file",
+                0,
+                fileDepth,
+                canOpen: false,
+                canExpand: false,
+                isExpanded: false,
+                isFile: true,
+                canDeleteFile: true));
+        }
+
+        var remaining = listing.VisibleFileCount - listing.Files.Count;
+        if (remaining > 0)
+        {
+            var otherBytes = Math.Max(0, listing.VisibleBytes - listedBytes);
+            rows.Add(new FolderBrowserRow(
+                "[other files]",
+                folderPath,
+                otherBytes,
+                $"{remaining:N0} smaller files",
+                0,
+                fileDepth,
+                canOpen: false,
+                canExpand: false,
+                isExpanded: false,
+                isFile: true,
+                canDeleteFile: false));
+        }
+        else if (listedCount == 0 && showLoadingPlaceholder && listing.FileCount > 0 && !FolderBrowserShowSystemFiles)
+        {
+            rows.Add(new FolderBrowserRow(
+                "[system files hidden]",
+                folderPath,
+                null,
+                $"{listing.FileCount:N0} system file(s) hidden",
+                0,
+                fileDepth,
+                canOpen: false,
+                canExpand: false,
+                isExpanded: false,
+                isFile: true,
+                canDeleteFile: false));
+        }
+    }
+
+    private async Task LoadPreviewFolderFilesAsync(List<string> folders, CancellationToken cancellationToken)
+    {
+        var includeSystem = FolderBrowserShowSystemFiles;
+        try
+        {
+            foreach (var folder in folders)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var listing = await Task.Run(
+                    () => FolderFileListing.ReadLargest(folder, FolderBrowserMaxFiles, cancellationToken, includeSystem),
+                    cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                _folderBrowserPreviewFilesLoading.Remove(folder);
+                _folderBrowserPreviewFiles[folder] = listing;
+                if (_folderBrowserFileTree is null)
+                {
+                    RebuildFolderBrowserPreview();
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Loading preview folder files failed.", ex);
+        }
     }
 
     private FolderBrowserRow CreatePreviewFolderRow(string name, string path, LiveFolderRow? live = null)
@@ -606,8 +888,10 @@ public sealed partial class MainViewModel
             ? bytes.HasValue ? "Verified by drive scan" : "Exact size unavailable"
             : bytes.HasValue ? "Quick scan complete"
             : scannedBytes.HasValue ? "Scanning folder contents" : "Waiting for exact size";
+        var canExpand = live?.CanExpand ?? true;
+        var isExpanded = live?.IsExpanded ?? (canExpand && _folderBrowserExpanded.Contains(path));
         return new FolderBrowserRow(name, path, bytes, detail, 0, live?.Depth ?? 0, canOpen: true,
-            canExpand: live?.CanExpand ?? false, isExpanded: live?.IsExpanded ?? false, isFile: false, scannedBytes);
+            canExpand: canExpand, isExpanded: isExpanded, isFile: false, scannedBytes);
     }
 
     private bool TryShowLiveFolderSizes(IReadOnlyList<LiveFolderSize> subfolders)
@@ -701,8 +985,18 @@ public sealed partial class MainViewModel
         }
     }
 
+    private void CancelPreviewFileLoads()
+    {
+        _folderBrowserPreviewFileLoadCts?.Cancel();
+        _folderBrowserPreviewFileLoadCts?.Dispose();
+        _folderBrowserPreviewFileLoadCts = null;
+        _folderBrowserPreviewFiles.Clear();
+        _folderBrowserPreviewFilesLoading.Clear();
+    }
+
     private void CancelFolderBrowserFileLoads()
     {
+        CancelPreviewFileLoads();
         _folderBrowserFileLoadCts?.Cancel();
         _folderBrowserFileLoadCts?.Dispose();
         _folderBrowserFileLoadCts = null;
@@ -882,6 +1176,11 @@ public sealed partial class MainViewModel
             var size = showAllocation ? tree.GetAllocatedBytes(child)!.Value : tree.GetTotalBytes(child);
             var name = tree.GetName(child);
             var childPath = Path.Join(folderPath, name);
+            if (IsDeletedFolderBrowserPath(childPath) || (!FolderBrowserShowSystemFiles && SystemPathFilter.IsSystemFolder(childPath)))
+            {
+                continue;
+            }
+
             var share = Share(size);
             var expanded = _folderBrowserExpanded.Contains(childPath);
             var hasContent = tree.HasChildFolders(child) || (showAllocation ? size > 0 : tree.GetFileCount(child) > 0);
@@ -938,7 +1237,7 @@ public sealed partial class MainViewModel
             {
                 AddFileSummary("[files in this scan]", unfilteredBytes, "live file listing unavailable");
             }
-            else if (!listing.Matches(directBytes, layout.DirectFileCount))
+            else if (!listing.Matches(directBytes, layout.DirectFileCount) && !HasDeletedFileUnder(folderPath))
             {
                 AddFileSummary("[files in this scan]", unfilteredBytes, "live file listing differs from the scan");
             }
@@ -947,17 +1246,23 @@ public sealed partial class MainViewModel
                 var listed = 0L;
                 foreach (var file in listing.Files)
                 {
+                    if (_folderBrowserDeletedFiles.Contains(file.Path))
+                    {
+                        continue;
+                    }
+
                     listed += file.Bytes;
                     var share = Share(file.Bytes);
                     entries.Add((file.Bytes, file.Name, new FolderBrowserRow(
                         file.Name, file.Path, file.Bytes, $"file{ShareText(share)}",
-                        share, depth, canOpen: false, canExpand: false, isExpanded: false, isFile: true), -1));
+                        share, depth, canOpen: false, canExpand: false, isExpanded: false, isFile: true,
+                        canDeleteFile: true), -1));
                 }
 
                 var otherFiles = listing.VisibleFileCount - listing.Files.Count;
                 if (otherFiles > 0)
                 {
-                    AddFileSummary("[other files]", listing.VisibleBytes - listed, $"{otherFiles:N0} smaller files");
+                    AddFileSummary("[other files]", Math.Max(0, listing.VisibleBytes - listed), $"{otherFiles:N0} smaller files");
                 }
             }
         }
@@ -1026,6 +1331,220 @@ public sealed partial class MainViewModel
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+        }
+    }
+
+    private bool HasDeletedFileUnder(string folderPath)
+    {
+        if (_folderBrowserDeletedFiles.Count == 0)
+        {
+            return false;
+        }
+
+        var normalized = Path.TrimEndingDirectorySeparator(folderPath);
+        foreach (var deleted in _folderBrowserDeletedFiles)
+        {
+            var parent = Path.GetDirectoryName(deleted);
+            if (parent is not null &&
+                Path.TrimEndingDirectorySeparator(parent).Equals(normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool IsDeletedFolderBrowserPath(string path)
+    {
+        if (_folderBrowserDeletedFiles.Count == 0 || string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        var normalized = Path.TrimEndingDirectorySeparator(path);
+        if (_folderBrowserDeletedFiles.Contains(normalized) || _folderBrowserDeletedFiles.Contains(path))
+        {
+            return true;
+        }
+
+        foreach (var deleted in _folderBrowserDeletedFiles)
+        {
+            var deletedNorm = Path.TrimEndingDirectorySeparator(deleted);
+            if (normalized.StartsWith(deletedNorm + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Deletes a file or folder through PathDeletionService (Recycle Bin for user paths, permanent fast delete
+    /// for protected paths after administrator + typed DELETE confirmation), then updates the live Folder Browser view.
+    /// </summary>
+    public async Task<(DeleteOutcome Outcome, string Message)> DeleteStoragePathAsync(
+        string? path,
+        bool allowProtected,
+        CancellationToken cancellationToken,
+        bool permanent = false)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return (DeleteOutcome.Failed, "No path provided.");
+        }
+
+        var (outcome, message) = await PathDeletionService.DeleteAsync(path, allowProtected, cancellationToken, permanent);
+        AppLog.Info($"Delete storage path '{path}': {outcome}. {message}");
+        StatusMessage = message;
+
+        if (outcome is DeleteOutcome.Deleted or DeleteOutcome.MovedToRecycleBin)
+        {
+            MarkStoragePathDeleted(path);
+        }
+
+        return (outcome, message);
+    }
+
+    /// <summary>
+    /// Empties all contents inside a folder while keeping the folder itself, guarded by PathDeletionService,
+    /// then refreshes the live Folder Browser view.
+    /// </summary>
+    public async Task<(DeleteOutcome Outcome, string Message)> EmptyStorageFolderAsync(
+        string? path,
+        bool allowProtected,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return (DeleteOutcome.Failed, "No folder path provided.");
+        }
+
+        var (outcome, message) = await PathDeletionService.EmptyFolderAsync(path, allowProtected, cancellationToken);
+        AppLog.Info($"Empty storage folder '{path}': {outcome}. {message}");
+        StatusMessage = message;
+
+        if (outcome == DeleteOutcome.Deleted)
+        {
+            MarkStorageFolderEmptied(path);
+        }
+
+        return (outcome, message);
+    }
+
+    /// <summary>
+    /// Deletes a single file shown in the Folder Browser or Storage Context pane,
+    /// then refreshes the visible list immediately without requiring a full drive rescan.
+    /// </summary>
+    public async Task<bool> DeleteStorageFileAsync(string? path, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        if (Directory.Exists(path))
+        {
+            StatusMessage = "Cannot delete a folder with Delete File.";
+            return false;
+        }
+
+        var (outcome, _) = await DeleteStoragePathAsync(path, allowProtected: false, cancellationToken);
+        return outcome is DeleteOutcome.Deleted or DeleteOutcome.MovedToRecycleBin;
+    }
+
+    private void MarkStorageFolderEmptied(string folderPath)
+    {
+        var normalized = Path.TrimEndingDirectorySeparator(folderPath);
+        _folderBrowserExpanded.RemoveWhere(p =>
+            p.Equals(normalized, StringComparison.OrdinalIgnoreCase) ||
+            p.StartsWith(normalized + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+        _folderBrowserPreviewFiles.Remove(folderPath);
+        _folderBrowserPreviewFiles.Remove(normalized);
+        _folderBrowserPreviewFilesLoading.Remove(folderPath);
+        _folderBrowserPreviewFilesLoading.Remove(normalized);
+        _folderBrowserCompletedSizes[normalized] = new CompletedFolderSize(normalized, 0, 0, 0, AllocationAttempted: true);
+        _folderBrowserQuickSizes[normalized] = 0;
+
+        foreach (var item in _allBiggestFiles
+            .Where(file => file.Path.StartsWith(normalized + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            .ToList())
+        {
+            _allBiggestFiles.Remove(item);
+            _biggestFiles.Remove(item);
+        }
+
+        RaisePropertyChanged(nameof(VisibleBiggestFilesText));
+
+        if (string.Equals(Path.TrimEndingDirectorySeparator(_folderBrowserPath), normalized, StringComparison.OrdinalIgnoreCase))
+        {
+            _ = BrowseFolderAsync(_folderBrowserPath);
+            return;
+        }
+
+        if (_folderBrowserFileTree is null)
+        {
+            RebuildFolderBrowserPreview();
+        }
+        else
+        {
+            RebuildFolderBrowserRows();
+        }
+    }
+
+    private void MarkStoragePathDeleted(string path)
+    {
+        var normalized = Path.TrimEndingDirectorySeparator(path);
+        _folderBrowserDeletedFiles.Add(normalized);
+        _folderBrowserExpanded.RemoveWhere(p =>
+            p.Equals(normalized, StringComparison.OrdinalIgnoreCase) ||
+            p.StartsWith(normalized + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+
+        var parent = Path.GetDirectoryName(normalized);
+        if (!string.IsNullOrEmpty(parent))
+        {
+            _folderBrowserPreviewFiles.Remove(parent);
+            _folderBrowserPreviewFilesLoading.Remove(parent);
+        }
+
+        var matchingBiggest = _allBiggestFiles
+            .Where(item =>
+                string.Equals(item.Path, normalized, StringComparison.OrdinalIgnoreCase) ||
+                item.Path.StartsWith(normalized + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (matchingBiggest.Count > 0)
+        {
+            foreach (var item in matchingBiggest)
+            {
+                _allBiggestFiles.Remove(item);
+                _biggestFiles.Remove(item);
+            }
+
+            RaisePropertyChanged(nameof(VisibleBiggestFilesText));
+        }
+
+        if (_selectedStorageItem is not null &&
+            (string.Equals(Path.TrimEndingDirectorySeparator(_selectedStorageItem.Path), normalized, StringComparison.OrdinalIgnoreCase) ||
+             _selectedStorageItem.Path.StartsWith(normalized + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+        {
+            SelectedStorageItem = null;
+        }
+
+        if (string.Equals(Path.TrimEndingDirectorySeparator(_folderBrowserPath), normalized, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrEmpty(parent))
+        {
+            _ = BrowseFolderAsync(parent);
+            return;
+        }
+
+        if (_folderBrowserFileTree is null)
+        {
+            RebuildFolderBrowserPreview();
+        }
+        else
+        {
+            RebuildFolderBrowserRows();
         }
     }
 }

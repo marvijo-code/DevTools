@@ -12,6 +12,8 @@ namespace DevTools.Services;
 /// </summary>
 public static class FastPathDeleter
 {
+    private static readonly SemaphoreSlim SingleDeleteConcurrencyGate = new(2, 2);
+
     public static Task<FastDeleteOutcome> DeleteAsync(
         string path,
         bool keepRoot = false,
@@ -33,12 +35,94 @@ public static class FastPathDeleter
         }
 
         var full = Path.GetFullPath(path);
-        if (NativeFastEngine.TryDeleteNative(full, keepRoot, workerCount, cancellationToken) is { } nativeOutcome)
+        SingleDeleteConcurrencyGate.Wait(cancellationToken);
+        try
         {
-            return nativeOutcome;
+            if (NativeFastEngine.TryDeleteNative(full, keepRoot, workerCount, cancellationToken) is { } nativeOutcome)
+            {
+                return nativeOutcome;
+            }
+
+            return DeleteManagedParallel(full, keepRoot, workerCount, cancellationToken);
+        }
+        finally
+        {
+            SingleDeleteConcurrencyGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Deletes multiple root paths in ONE shared native NT-native worker pool (or bounded managed parallel
+    /// fallback), firing <paramref name="onItemCompleted"/> as each root finishes. Pass largest targets first
+    /// to reclaim disk space immediately.
+    /// </summary>
+    public static Task<FastDeleteOutcome[]> DeleteBatchAsync(
+        IReadOnlyList<string> paths,
+        bool keepRoot = false,
+        Action<int, FastDeleteOutcome>? onItemCompleted = null,
+        int workerCount = 0,
+        CancellationToken cancellationToken = default)
+    {
+        if (paths.Count == 0)
+        {
+            return Task.FromResult(Array.Empty<FastDeleteOutcome>());
         }
 
-        return DeleteManagedParallel(full, keepRoot, workerCount, cancellationToken);
+        var normalized = new string[paths.Count];
+        for (var i = 0; i < paths.Count; i++)
+        {
+            normalized[i] = string.IsNullOrWhiteSpace(paths[i]) ? string.Empty : Path.GetFullPath(paths[i]);
+        }
+
+        return Task.Run(() =>
+        {
+            if (NativeFastEngine.TryDeletePathsBatchNative(
+                    normalized,
+                    keepRoot,
+                    onItemCompleted,
+                    workerCount,
+                    cancellationToken) is { } nativeOutcomes)
+            {
+                return nativeOutcomes;
+            }
+
+            var outcomes = new FastDeleteOutcome[normalized.Length];
+            using var gate = new SemaphoreSlim(2, 2);
+            var tasks = new Task[normalized.Length];
+            for (var i = 0; i < normalized.Length; i++)
+            {
+                var idx = i;
+                var target = normalized[idx];
+                tasks[idx] = Task.Run(() =>
+                {
+                    gate.Wait(cancellationToken);
+                    try
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var outcome = string.IsNullOrEmpty(target)
+                            ? new FastDeleteOutcome(0, 0, 0, 0, false, 0, false, TimeSpan.Zero)
+                            : DeleteManagedParallel(target, keepRoot, workerCount, cancellationToken);
+                        outcomes[idx] = outcome;
+                        onItemCompleted?.Invoke(idx, outcome);
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                }, cancellationToken);
+            }
+
+            try
+            {
+                Task.WaitAll(tasks);
+            }
+            catch (AggregateException ae) when (ae.InnerExceptions.All(e => e is OperationCanceledException))
+            {
+                // Return partial outcomes; caller checks cancellationToken.
+            }
+
+            return outcomes;
+        }, cancellationToken);
     }
 
     internal static FastDeleteOutcome DeleteManagedParallel(

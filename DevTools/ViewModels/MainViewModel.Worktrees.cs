@@ -27,6 +27,7 @@ public sealed partial class MainViewModel
     private readonly Lazy<WorktreeAnalyzer> _worktreeAnalyzer;
     private readonly SemaphoreSlim _worktreeRefreshGate = new(1, 1);
     private readonly List<WorktreeItem> _allWorktrees = [];
+    private readonly HashSet<string> _removedPathsDuringRefresh = new(StringComparer.OrdinalIgnoreCase);
     private string _worktreeHeadline = "Worktrees have not been scanned yet.";
     private string _worktreeStatusText = "No worktree snapshot loaded.";
     private string _worktreeFilter = "All";
@@ -37,6 +38,7 @@ public sealed partial class MainViewModel
     private bool _hasWorktreeSnapshot;
     private bool _isBulkRemovingWorktrees;
     private CancellationTokenSource? _worktreeBulkCts;
+    private CancellationTokenSource? _worktreeSizingCts;
 
     public ObservableCollection<WorktreeItem> Worktrees { get; } = [];
 
@@ -58,7 +60,13 @@ public sealed partial class MainViewModel
     public bool IsWorktreeRefreshing
     {
         get => _isWorktreeRefreshing;
-        private set => SetProperty(ref _isWorktreeRefreshing, value);
+        private set
+        {
+            if (SetProperty(ref _isWorktreeRefreshing, value))
+            {
+                RaiseWorktreeBulkProperties();
+            }
+        }
     }
 
     public string WorktreeFilter
@@ -124,21 +132,49 @@ public sealed partial class MainViewModel
 
     public bool HasSelectedWorktrees => SelectedWorktreeCount > 0;
 
-    public bool CanBulkRemoveSelected => HasSelectedWorktrees && !_isBulkRemovingWorktrees && !_isWorktreeRefreshing;
+    public bool CanBulkRemoveSelected => HasSelectedWorktrees && !_isBulkRemovingWorktrees;
 
     public int SafeVisibleWorktreeCount => Worktrees.Count(item => item.IsSafeToRemove && item.CanRemove);
 
     public long SafeVisibleWorktreeBytes => Worktrees.Where(item => item.IsSafeToRemove && item.CanRemove).Sum(item => item.SizeBytes ?? 0);
 
-    public bool CanRemoveAllSafeVisible => SafeVisibleWorktreeCount > 0 && !_isBulkRemovingWorktrees && !_isWorktreeRefreshing;
+    public bool CanRemoveAllSafeVisible => SafeVisibleWorktreeCount > 0 && !_isBulkRemovingWorktrees;
 
-    public string BulkRemoveSelectedButtonText => SelectedWorktreeCount == 0
-        ? "Remove Selected"
-        : $"Remove Selected ({SelectedWorktreeCount} - {WorktreeItem.FormatBytes(SelectedWorktreeBytes)})";
+    public string BulkRemoveSelectedButtonText
+    {
+        get
+        {
+            var count = SelectedWorktreeCount;
+            if (count == 0)
+            {
+                return "Remove Selected";
+            }
 
-    public string RemoveAllSafeButtonText => SafeVisibleWorktreeCount == 0
-        ? "Remove All Safe"
-        : $"Remove All Safe ({SafeVisibleWorktreeCount} - {WorktreeItem.FormatBytes(SafeVisibleWorktreeBytes)})";
+            var bytes = SelectedWorktreeBytes;
+            var anyUnknown = _allWorktrees.Any(item => item.IsSelected && !item.IsMissing && item.SizeBytes is null);
+            return bytes == 0 && anyUnknown
+                ? $"Remove Selected ({count})"
+                : $"Remove Selected ({count} - {WorktreeItem.FormatBytes(bytes)})";
+        }
+    }
+
+    public string RemoveAllSafeButtonText
+    {
+        get
+        {
+            var count = SafeVisibleWorktreeCount;
+            if (count == 0)
+            {
+                return "Remove All Safe";
+            }
+
+            var bytes = SafeVisibleWorktreeBytes;
+            var anyUnknown = Worktrees.Any(item => item.IsSafeToRemove && item.CanRemove && !item.IsMissing && item.SizeBytes is null);
+            return bytes == 0 && anyUnknown
+                ? $"Remove All Safe ({count})"
+                : $"Remove All Safe ({count} - {WorktreeItem.FormatBytes(bytes)})";
+        }
+    }
 
     public string SelectedWorktreeSummaryText
     {
@@ -227,23 +263,68 @@ public sealed partial class MainViewModel
             return null;
         }
 
+        CancelBackgroundWorktreeSizing();
         _worktreeBulkCts?.Dispose();
         _worktreeBulkCts = new CancellationTokenSource();
         var token = _worktreeBulkCts.Token;
 
+        var uniqueTargets = new List<WorktreeItem>(targets.Count);
+        var byPath = new Dictionary<string, WorktreeItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in targets)
+        {
+            if (byPath.TryAdd(item.Path, item))
+            {
+                uniqueTargets.Add(item);
+            }
+        }
+
+        var plan = WorktreeBulkPolicy.Plan(uniqueTargets.Select(item => item.ToBulkCandidate()));
+        var activeRemoving = plan.GetApprovedTargets(explicitApprovalGranted)
+            .Select(c => byPath[c.Path])
+            .ToList();
+
         IsBulkRemovingWorktrees = true;
-        SetWorktreeStatus($"Removing {targets.Count} worktree(s)...");
-        StatusMessage = $"Removing {targets.Count} worktree(s)...";
+        foreach (var item in activeRemoving)
+        {
+            item.SetRemoving(true);
+        }
+
+        SetWorktreeStatus($"Removing {activeRemoving.Count} worktree(s)...");
+        StatusMessage = $"Removing {activeRemoving.Count} worktree(s)...";
+
+        void RemoveWorktreeFromUi(WorktreeItem removed)
+        {
+            _removedPathsDuringRefresh.Add(removed.Path);
+            removed.SelectionChanged -= WorktreeItem_SelectionChanged;
+            removed.IsSelected = false;
+            removed.SetRemoving(false);
+            _allWorktrees.Remove(removed);
+            Worktrees.Remove(removed);
+        }
 
         try
         {
             var progress = new Progress<WorktreeBulkProgress>(update =>
             {
+                if (update.CompletedItem is { } completedItem)
+                {
+                    if (update.Succeeded)
+                    {
+                        RemoveWorktreeFromUi(completedItem);
+                        UpdateWorktreeHeadline();
+                        RaisePropertyChanged(nameof(VisibleWorktreesText));
+                    }
+                    else
+                    {
+                        completedItem.SetRemoving(false);
+                    }
+                }
+
                 SetWorktreeStatus($"Removed {update.Completed} of {update.Total} ({WorktreeItem.FormatBytes(update.BytesFreed)} freed) - {update.CurrentPath}");
             });
 
             var result = await _worktreeAnalyzer.Value.RemoveBulkAsync(
-                targets,
+                uniqueTargets,
                 explicitApprovalGranted,
                 deleteBranches,
                 allowUnmergedBranchDelete,
@@ -252,10 +333,7 @@ public sealed partial class MainViewModel
 
             foreach (var removed in result.Removed)
             {
-                removed.SelectionChanged -= WorktreeItem_SelectionChanged;
-                removed.IsSelected = false;
-                _allWorktrees.Remove(removed);
-                Worktrees.Remove(removed);
+                RemoveWorktreeFromUi(removed);
             }
 
             var parts = new List<string>
@@ -290,6 +368,9 @@ public sealed partial class MainViewModel
             const string msg = "Bulk worktree removal canceled.";
             StatusMessage = msg;
             SetWorktreeStatus(msg);
+            UpdateWorktreeHeadline();
+            RaisePropertyChanged(nameof(VisibleWorktreesText));
+            RaiseWorktreeBulkProperties();
             return null;
         }
         catch (Exception ex)
@@ -301,6 +382,14 @@ public sealed partial class MainViewModel
         }
         finally
         {
+            foreach (var item in activeRemoving)
+            {
+                if (item.IsRemoving)
+                {
+                    item.SetRemoving(false);
+                }
+            }
+
             IsBulkRemovingWorktrees = false;
             _worktreeBulkCts?.Dispose();
             _worktreeBulkCts = null;
@@ -359,32 +448,51 @@ public sealed partial class MainViewModel
 
         try
         {
+            CancelBackgroundWorktreeSizing();
+            _removedPathsDuringRefresh.Clear();
             IsWorktreeRefreshing = true;
             SetWorktreeStatus("Looking for worktrees...");
             StatusMessage = "Refreshing worktrees...";
 
             var isFirstReport = true;
+            var lastHeadlineUpdateTick = 0L;
             var progress = new Progress<WorktreeProgress>(update =>
             {
                 if (isFirstReport)
                 {
                     isFirstReport = false;
                     SetWorktrees(update.Items);
+                    SetWorktreeStatus(update.StatusText);
+                    UpdateWorktreeHeadline();
+                    lastHeadlineUpdateTick = Environment.TickCount64;
+                    return;
                 }
 
                 SetWorktreeStatus(update.StatusText);
-                UpdateWorktreeHeadline();
+                var now = Environment.TickCount64;
+                if (update.IsCompleted || now - lastHeadlineUpdateTick >= 200)
+                {
+                    lastHeadlineUpdateTick = now;
+                    UpdateWorktreeHeadline();
+                }
             });
 
             var snapshot = await _worktreeAnalyzer.Value.CaptureAsync(progress, cancellationToken);
             SetWorktrees(snapshot.Items);
             _hasWorktreeSnapshot = true;
             RaisePropertyChanged(nameof(HasWorktreeSnapshot));
-            SetWorktreeStatus($"Last worktree refresh: {snapshot.CapturedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}. Scanned {snapshot.RepositoryCount} repositories under {snapshot.RootPath}.{snapshot.Note}");
+            var pendingSizes = snapshot.Items.Count(item => !item.IsMissing && item.SizeBytes is null);
+            var sizeNote = pendingSizes > 0 ? $" Measuring folder sizes for {pendingSizes} worktrees in the background..." : string.Empty;
+            SetWorktreeStatus($"Last worktree refresh: {snapshot.CapturedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}. Scanned {snapshot.RepositoryCount} repositories under {snapshot.RootPath}.{snapshot.Note}{sizeNote}");
             UpdateWorktreeHeadline();
             SyncWorktreeRepositories(reorder: true);
             StatusMessage = $"Loaded {_allWorktrees.Count} worktrees.";
-            AppLog.Info($"RefreshWorktreesAsync loaded {_allWorktrees.Count} worktrees.");
+            AppLog.Info($"RefreshWorktreesAsync loaded {_allWorktrees.Count} worktrees (pendingSizes={pendingSizes}).");
+
+            if (pendingSizes > 0)
+            {
+                StartBackgroundWorktreeSizing(snapshot);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -416,6 +524,7 @@ public sealed partial class MainViewModel
             return false;
         }
 
+        CancelBackgroundWorktreeSizing();
         item.SetRemoving(true);
         try
         {
@@ -425,6 +534,9 @@ public sealed partial class MainViewModel
 
             if (success)
             {
+                _removedPathsDuringRefresh.Add(item.Path);
+                item.SelectionChanged -= WorktreeItem_SelectionChanged;
+                item.IsSelected = false;
                 _allWorktrees.Remove(item);
                 Worktrees.Remove(item);
                 UpdateWorktreeHeadline();
@@ -461,6 +573,9 @@ public sealed partial class MainViewModel
                 if (success)
                 {
                     cleared++;
+                    _removedPathsDuringRefresh.Add(missing.Path);
+                    missing.SelectionChanged -= WorktreeItem_SelectionChanged;
+                    missing.IsSelected = false;
                     _allWorktrees.Remove(missing);
                     Worktrees.Remove(missing);
                 }
@@ -503,6 +618,11 @@ public sealed partial class MainViewModel
         _allWorktrees.Clear();
         foreach (var item in items)
         {
+            if (_removedPathsDuringRefresh.Contains(item.Path))
+            {
+                continue;
+            }
+
             item.SelectionChanged += WorktreeItem_SelectionChanged;
             _allWorktrees.Add(item);
         }
@@ -667,6 +787,150 @@ public sealed partial class MainViewModel
 
         SyncWorktreeRepositories(reorder: false);
         RaiseWorktreeBulkProperties();
+        if (SelectedWorktree is not null)
+        {
+            var selectedPath = SelectedWorktree.Path;
+            SelectedWorktree = _allWorktrees.FirstOrDefault(
+                item => string.Equals(item.Path, selectedPath, StringComparison.OrdinalIgnoreCase));
+        }
+
+        RaisePropertyChanged(nameof(WorktreesContextSummaryText));
+        RaisePropertyChanged(nameof(SelectedWorktreeSafetyText));
+        if (_activeTab == MainContentTab.Worktrees)
+        {
+            RaisePropertyChanged(nameof(ContextPaneSubtitle));
+        }
+    }
+
+    private void CancelBackgroundWorktreeSizing()
+    {
+        var previous = _worktreeSizingCts;
+        _worktreeSizingCts = null;
+        if (previous is not null)
+        {
+            try
+            {
+                previous.Cancel();
+            }
+            catch
+            {
+            }
+
+            previous.Dispose();
+        }
+    }
+
+    private void StartBackgroundWorktreeSizing(WorktreeSnapshot snapshot)
+    {
+        CancelBackgroundWorktreeSizing();
+        var cts = new CancellationTokenSource();
+        _worktreeSizingCts = cts;
+        var token = cts.Token;
+        var totalToMeasure = snapshot.Items.Count(item => !item.IsMissing && item.SizeBytes is null);
+        if (totalToMeasure == 0)
+        {
+            return;
+        }
+
+        var lastUiTick = Environment.TickCount64;
+        var uiLock = new object();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        // Capture the UI SynchronizationContext via Progress<T> so every WorktreeItem property change runs safely on the UI thread.
+        IProgress<(WorktreeItem Item, long? Bytes, int Done)> uiProgress = new Progress<(WorktreeItem Item, long? Bytes, int Done)>(update =>
+        {
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            update.Item.ApplySize(update.Bytes);
+            var now = Environment.TickCount64;
+            var shouldUpdateSummary = false;
+            lock (uiLock)
+            {
+                if (update.Done >= totalToMeasure || now - lastUiTick >= 250)
+                {
+                    lastUiTick = now;
+                    shouldUpdateSummary = true;
+                }
+            }
+
+            if (shouldUpdateSummary)
+            {
+                UpdateWorktreeHeadline();
+                SetWorktreeStatus(
+                    $"Last worktree refresh: {snapshot.CapturedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}. " +
+                    $"Measured sizes for {update.Done} of {totalToMeasure} worktrees...");
+            }
+        });
+
+        _ = MeasureWorktreeSizesBackgroundCoreAsync(snapshot, totalToMeasure, uiProgress, clock, cts);
+    }
+
+    private async Task MeasureWorktreeSizesBackgroundCoreAsync(
+        WorktreeSnapshot snapshot,
+        int totalToMeasure,
+        IProgress<(WorktreeItem Item, long? Bytes, int Done)> uiProgress,
+        System.Diagnostics.Stopwatch clock,
+        CancellationTokenSource cts)
+    {
+        var doneCount = 0;
+        try
+        {
+            await _worktreeAnalyzer.Value.MeasureSizesAsync(
+                snapshot.Items,
+                (item, bytes) =>
+                {
+                    var done = Interlocked.Increment(ref doneCount);
+                    uiProgress.Report((item, bytes, done));
+                },
+                cts.Token);
+
+            if (cts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            clock.Stop();
+            SyncWorktreeRepositories(reorder: true);
+            ApplyWorktreeFilter();
+            UpdateWorktreeHeadline();
+            SetWorktreeStatus(
+                $"Last worktree refresh: {snapshot.CapturedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}. " +
+                $"Scanned {snapshot.RepositoryCount} repositories under {snapshot.RootPath}.{snapshot.Note}");
+            AppLog.Info($"Background worktree sizing completed: {doneCount} folders in {clock.ElapsedMilliseconds} ms.");
+        }
+        catch (OperationCanceledException)
+        {
+            foreach (var item in snapshot.Items)
+            {
+                if (item.SizeBytes is null)
+                {
+                    item.SetMeasuringSize(false);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Background worktree sizing failed.", ex);
+            foreach (var item in snapshot.Items)
+            {
+                if (item.SizeBytes is null)
+                {
+                    item.SetMeasuringSize(false);
+                }
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_worktreeSizingCts, cts))
+            {
+                _worktreeSizingCts = null;
+            }
+
+            cts.Dispose();
+        }
     }
 
     private void SetWorktreeStatus(string statusText)

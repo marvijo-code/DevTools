@@ -175,7 +175,7 @@ public sealed partial class MainViewModel
                $"Safe options: up to {CleanupRules.FormatBytes(SumFor(CleanupVerdict.Safe))}, no real downside. " +
                $"Careful: up to {CleanupRules.FormatBytes(SumFor(CleanupVerdict.Careful))}, read the note first. " +
                $"Your call: up to {CleanupRules.FormatBytes(SumFor(CleanupVerdict.YourCall))}. " +
-               "Docker sizes free space inside Docker's disk until 'Shrink Docker disk' hands it back to Windows.";
+               "WSL and Docker virtual disks keep host space until 'Shrink WSL and Docker virtual disks' compacts them.";
     }
 
     private void SetCleanupRefreshing(bool isRefreshing)

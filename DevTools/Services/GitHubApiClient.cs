@@ -318,6 +318,210 @@ public sealed partial class GitHubApiClient
     }
 
     /// <summary>
+    /// Batch-fetches pull requests for many branches in a repository using GitHub GraphQL aliases
+    /// (40 branches per request, finding PRs of any age with identical filtering to
+    /// <see cref="GetPullRequestsForBranchAsync"/>). Falls back to parallel REST queries if GraphQL fails.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, IReadOnlyList<BranchPullRequest>>> GetPullRequestsForBranchesAsync(
+        RepositoryDefinition repository,
+        IReadOnlyList<string> branches,
+        CancellationToken cancellationToken)
+    {
+        await EnsureTokenConfiguredAsync(cancellationToken);
+
+        var uniqueBranches = branches
+            .Where(branch => !string.IsNullOrWhiteSpace(branch))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var results = new Dictionary<string, IReadOnlyList<BranchPullRequest>>(StringComparer.OrdinalIgnoreCase);
+        if (uniqueBranches.Count == 0)
+        {
+            return results;
+        }
+
+        if (uniqueBranches.Count <= 2)
+        {
+            var tasks = uniqueBranches.Select(async branch =>
+                (Branch: branch, Pulls: await GetPullRequestsForBranchAsync(repository, branch, cancellationToken)));
+            foreach (var entry in await Task.WhenAll(tasks))
+            {
+                results[entry.Branch] = entry.Pulls;
+            }
+
+            return results;
+        }
+
+        try
+        {
+            const int batchSize = 40;
+            var batches = new List<List<string>>();
+            for (var i = 0; i < uniqueBranches.Count; i += batchSize)
+            {
+                batches.Add(uniqueBranches.GetRange(i, Math.Min(batchSize, uniqueBranches.Count - i)));
+            }
+
+            using var gate = new SemaphoreSlim(4, 4);
+            var batchTasks = batches.Select(async batch =>
+            {
+                await gate.WaitAsync(cancellationToken);
+                try
+                {
+                    return await QueryPullRequestsBatchGraphQlAsync(repository, batch, cancellationToken);
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            });
+
+            foreach (var batchMap in await Task.WhenAll(batchTasks))
+            {
+                foreach (var (branch, pulls) in batchMap)
+                {
+                    results[branch] = pulls;
+                }
+            }
+
+            return results;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Info($"GraphQL PR batch failed for {repository.FullName} ({ex.Message}); falling back to parallel REST.");
+        }
+
+        // Fallback: parallel per-branch REST requests.
+        using var restGate = new SemaphoreSlim(6, 6);
+        var restTasks = uniqueBranches.Select(async branch =>
+        {
+            await restGate.WaitAsync(cancellationToken);
+            try
+            {
+                var pulls = await GetPullRequestsForBranchAsync(repository, branch, cancellationToken);
+                return (Branch: branch, Pulls: pulls);
+            }
+            finally
+            {
+                restGate.Release();
+            }
+        });
+
+        foreach (var entry in await Task.WhenAll(restTasks))
+        {
+            results[entry.Branch] = entry.Pulls;
+        }
+
+        return results;
+    }
+
+    private async Task<Dictionary<string, IReadOnlyList<BranchPullRequest>>> QueryPullRequestsBatchGraphQlAsync(
+        RepositoryDefinition repository,
+        IReadOnlyList<string> branches,
+        CancellationToken cancellationToken)
+    {
+        var sb = new System.Text.StringBuilder(branches.Count * 140 + 128);
+        sb.Append("query { repository(owner: ");
+        sb.Append(JsonSerializer.Serialize(repository.Owner));
+        sb.Append(", name: ");
+        sb.Append(JsonSerializer.Serialize(repository.Name));
+        sb.Append(") { ");
+        for (var i = 0; i < branches.Count; i++)
+        {
+            sb.Append('b').Append(i);
+            sb.Append(": pullRequests(headRefName: ");
+            sb.Append(JsonSerializer.Serialize(branches[i]));
+            sb.Append(", first: 20, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number state isDraft merged headRefOid baseRefName url isCrossRepository } } ");
+        }
+        sb.Append("} }");
+
+        var payload = JsonSerializer.Serialize(new { query = sb.ToString() });
+        using var request = new HttpRequestMessage(HttpMethod.Post, "graphql")
+        {
+            Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json")
+        };
+        AddAuthHeader(request);
+
+        using var response = await _httpClient.Value.SendAsync(request, cancellationToken);
+        var content = await response.Content.ReadAsStringAsync(cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException($"GitHub GraphQL {response.StatusCode}: {content}");
+        }
+
+        using var doc = JsonDocument.Parse(content);
+        if (doc.RootElement.TryGetProperty("errors", out var errorsElement) &&
+            errorsElement.ValueKind == JsonValueKind.Array &&
+            errorsElement.GetArrayLength() > 0)
+        {
+            throw new InvalidOperationException($"GitHub GraphQL returned error: {errorsElement[0]}");
+        }
+
+        var map = new Dictionary<string, IReadOnlyList<BranchPullRequest>>(StringComparer.OrdinalIgnoreCase);
+        if (!doc.RootElement.TryGetProperty("data", out var dataElement) ||
+            dataElement.ValueKind != JsonValueKind.Object ||
+            !dataElement.TryGetProperty("repository", out var repoElement) ||
+            repoElement.ValueKind != JsonValueKind.Object)
+        {
+            foreach (var branch in branches)
+            {
+                map[branch] = [];
+            }
+
+            return map;
+        }
+
+        for (var i = 0; i < branches.Count; i++)
+        {
+            var alias = $"b{i}";
+            var list = new List<BranchPullRequest>();
+            if (repoElement.TryGetProperty(alias, out var prConn) &&
+                prConn.ValueKind == JsonValueKind.Object &&
+                prConn.TryGetProperty("nodes", out var nodes) &&
+                nodes.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var node in nodes.EnumerateArray())
+                {
+                    if (node.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    var isCrossRepo = node.TryGetProperty("isCrossRepository", out var crossProp) && crossProp.GetBoolean();
+                    if (isCrossRepo)
+                    {
+                        continue;
+                    }
+
+                    var number = node.TryGetProperty("number", out var numProp) ? numProp.GetInt32() : 0;
+                    var state = node.TryGetProperty("state", out var stateProp) ? stateProp.GetString() : null;
+                    var isDraft = node.TryGetProperty("isDraft", out var draftProp) && draftProp.GetBoolean();
+                    var isMerged = node.TryGetProperty("merged", out var mergedProp) && mergedProp.GetBoolean();
+                    var headSha = node.TryGetProperty("headRefOid", out var shaProp) ? shaProp.GetString() ?? string.Empty : string.Empty;
+                    var baseBranch = node.TryGetProperty("baseRefName", out var baseProp) ? baseProp.GetString() ?? string.Empty : string.Empty;
+                    var url = node.TryGetProperty("url", out var urlProp) ? urlProp.GetString() : null;
+
+                    list.Add(new BranchPullRequest(
+                        number,
+                        string.Equals(state, "OPEN", StringComparison.OrdinalIgnoreCase),
+                        isMerged,
+                        isDraft,
+                        headSha,
+                        baseBranch,
+                        url ?? $"https://github.com/{repository.FullName}/pull/{number}"));
+                }
+            }
+
+            map[branches[i]] = list;
+        }
+
+        return map;
+    }
+
+    /// <summary>
     /// Collapses a PR's review history to a single outcome.
     /// <para>
     /// GitHub's own reviewDecision is deliberately not used: it reports merge readiness, so it can still read

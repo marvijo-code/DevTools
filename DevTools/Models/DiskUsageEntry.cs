@@ -71,6 +71,8 @@ public sealed class DiskUsageEntry : ObservableObject
 
     public bool CanClear => ExistsOnDisk && !IsMeasuring && IsClearableDirectory(Path) && Directory.Exists(Path);
 
+    public bool CanDelete => ExistsOnDisk && !IsMeasuring && IsDeletablePath(Path) && (Directory.Exists(Path) || File.Exists(Path));
+
     public IReadOnlyList<DiskUsageEntry> Children => _children;
 
     public bool HasChildren => _children.Count > 0;
@@ -181,6 +183,7 @@ public sealed class DiskUsageEntry : ObservableObject
         _childrenLoaded = source._childrenLoaded;
         RaisePropertyChanged(nameof(HasLoadedChildren));
         RaisePropertyChanged(nameof(CanClear));
+        RaisePropertyChanged(nameof(CanDelete));
     }
 
     public void SetChildren(IEnumerable<DiskUsageEntry> children) =>
@@ -230,6 +233,7 @@ public sealed class DiskUsageEntry : ObservableObject
         Usage = $"Measuring... {FormatDuration(TimeSpan.Zero)}";
         Note = note ?? "Scanning this path now.";
         RaisePropertyChanged(nameof(CanClear));
+        RaisePropertyChanged(nameof(CanDelete));
     }
 
     public void CompleteMeasurement(bool existsOnDisk, long? sizeBytes, string usage, string? note, TimeSpan elapsed)
@@ -241,6 +245,7 @@ public sealed class DiskUsageEntry : ObservableObject
         Usage = usage;
         Note = BuildCompletedNote(note, elapsed);
         RaisePropertyChanged(nameof(CanClear));
+        RaisePropertyChanged(nameof(CanDelete));
     }
 
     public void RefreshLiveState(DateTimeOffset now)
@@ -251,6 +256,31 @@ public sealed class DiskUsageEntry : ObservableObject
         }
 
         Usage = $"Measuring... {FormatDuration(now - _measurementStartedAt.Value)}";
+    }
+
+    internal static bool IsDeletablePath(string rawPath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(rawPath) || !System.IO.Path.IsPathFullyQualified(rawPath))
+            {
+                return false;
+            }
+
+            var absolutePath = System.IO.Path.GetFullPath(rawPath);
+            var root = System.IO.Path.GetPathRoot(absolutePath);
+            var fullPath = NormalizePath(absolutePath);
+            if (fullPath.Length <= 3 || WindowsVolumePaths.GetVolumeGuid(root).HasValue)
+            {
+                return false;
+            }
+
+            return !string.Equals(fullPath, NormalizePath(root ?? string.Empty), StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     internal static bool IsClearableDirectory(string rawPath)

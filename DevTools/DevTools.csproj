@@ -1,7 +1,10 @@
 <Project Sdk="Uno.Sdk">
   <PropertyGroup>
-    <TargetFrameworks>net10.0-windows10.0.26100</TargetFrameworks>
+    <TargetFrameworks>net11.0-windows10.0.26100</TargetFrameworks>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- ReadyToRun AOT is used for Release publish (full NativeAOT and ILLink trimming are incompatible with WinUI reflection Binding and System.Management WMI). -->
+    <PublishTrimmed>false</PublishTrimmed>
+    <NoWarn>$(NoWarn);CsWinRT1032</NoWarn>
 
     <OutputType>Exe</OutputType>
     <UnoSingleProject>true</UnoSingleProject>

@@ -130,7 +130,9 @@ public sealed class WorktreeItem : ObservableObject
         DirtyCount ?? 0,
         IsAppManaged,
         IsAnalyzing,
-        SizeBytes ?? 0);
+        SizeBytes ?? 0,
+        IsStatusKnown: IsMissing || _dirtyCount is not null,
+        IsSizeKnown: IsMissing || _sizeBytes is not null);
 
     public string RemoveButtonText =>
         _isRemoving ? "Removing..." :

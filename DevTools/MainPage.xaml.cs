@@ -638,6 +638,14 @@ public sealed partial class MainPage : Page
         await ViewModel.RemoveWorktreeAsync(item, CancellationToken.None);
     }
 
+    private void WorktreeSelection_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is CheckBox { Tag: WorktreeItem item } checkBox)
+        {
+            item.IsSelected = checkBox.IsChecked == true;
+        }
+    }
+
     private void FilterSafeWorktrees_Click(object sender, RoutedEventArgs e)
     {
         ViewModel.FilterToSafeAndSelectAll();
@@ -718,11 +726,16 @@ public sealed partial class MainPage : Page
             });
             body.Children.Add(deleteMergedBranchesBox);
 
+            var anySafeUnknownSize = plan.SafeItems.Any(i => !i.IsMissing && !i.IsSizeKnown);
+            var safeButtonLabel = plan.SafeBytes == 0 && anySafeUnknownSize
+                ? $"Remove {plan.SafeItems.Count} Safe"
+                : $"Remove {plan.SafeItems.Count} Safe ({WorktreeItem.FormatBytes(plan.SafeBytes)})";
+
             var confirm = await ShowConfirmationDialogAsync(() => new ContentDialog
             {
                 Title = $"Remove {plan.SafeItems.Count} Safe Worktree(s)?",
                 Content = body,
-                PrimaryButtonText = $"Remove {plan.SafeItems.Count} Safe ({WorktreeItem.FormatBytes(plan.SafeBytes)})",
+                PrimaryButtonText = safeButtonLabel,
                 CloseButtonText = "Cancel",
                 DefaultButton = ContentDialogButton.Close,
                 XamlRoot = XamlRoot
@@ -788,6 +801,9 @@ public sealed partial class MainPage : Page
             {
                 return;
             }
+
+            // Allow WinUI/Uno to finish tearing down Dialog 1 before opening Dialog 2.
+            await Task.Delay(50);
         }
 
         // Explicit approval prompt for unmerged/dirty/unsafe worktrees.
@@ -840,7 +856,7 @@ public sealed partial class MainPage : Page
             {
                 dialog.IsPrimaryButtonEnabled =
                     ackCheckBox.IsChecked == true &&
-                    string.Equals(phraseBox.Text?.Trim(), "APPROVE", StringComparison.Ordinal);
+                    string.Equals(phraseBox.Text?.Trim(), "APPROVE", StringComparison.OrdinalIgnoreCase);
             }
 
             ackCheckBox.Checked += (_, _) => UpdateEnabled();
@@ -1816,14 +1832,45 @@ public sealed partial class MainPage : Page
         }
 
         var sizeLine = string.IsNullOrWhiteSpace(sizeText) || sizeText == "-" ? string.Empty : $"\n\nSize: {sizeText}";
-        var result = await ShowConfirmationDialogAsync(() => new ContentDialog
+        var permanentCheckBox = new CheckBox
         {
-            Title = $"Delete this {kind}?",
-            Content = $"{targetPath}{sizeLine}\n\nIt moves to the Recycle Bin, so it can still be restored.",
-            PrimaryButtonText = "Delete",
-            CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = XamlRoot
+            Content = "Delete permanently (fast, frees disk space immediately)",
+            IsChecked = false
+        };
+        var explanationText = new TextBlock
+        {
+            Text = $"{targetPath}{sizeLine}\n\nBy default, it moves to the Recycle Bin so it can still be restored.",
+            TextWrapping = TextWrapping.Wrap,
+            IsTextSelectionEnabled = true
+        };
+        var body = new StackPanel { Spacing = 10 };
+        body.Children.Add(explanationText);
+        body.Children.Add(permanentCheckBox);
+
+        var result = await ShowConfirmationDialogAsync(() =>
+        {
+            var dialog = new ContentDialog
+            {
+                Title = $"Delete this {kind}?",
+                Content = body,
+                PrimaryButtonText = "Delete",
+                CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot
+            };
+
+            void UpdateDeleteLabel()
+            {
+                var isPermanent = permanentCheckBox.IsChecked == true;
+                dialog.PrimaryButtonText = isPermanent ? "Delete permanently" : "Delete";
+                explanationText.Text = isPermanent
+                    ? $"{targetPath}{sizeLine}\n\nPermanent fast delete skips the Recycle Bin and frees disk space right away. This cannot be undone."
+                    : $"{targetPath}{sizeLine}\n\nBy default, it moves to the Recycle Bin so it can still be restored.";
+            }
+
+            permanentCheckBox.Checked += (_, _) => UpdateDeleteLabel();
+            permanentCheckBox.Unchecked += (_, _) => UpdateDeleteLabel();
+            return dialog;
         });
 
         if (result != ContentDialogResult.Primary)
@@ -1831,7 +1878,11 @@ public sealed partial class MainPage : Page
             return;
         }
 
-        await ViewModel.DeleteStoragePathAsync(targetPath, allowProtected: false, CancellationToken.None);
+        await ViewModel.DeleteStoragePathAsync(
+            targetPath,
+            allowProtected: false,
+            CancellationToken.None,
+            permanent: permanentCheckBox.IsChecked == true);
     }
 
     /// <summary>

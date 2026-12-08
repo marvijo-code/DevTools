@@ -1387,14 +1387,15 @@ public sealed partial class MainViewModel
     public async Task<(DeleteOutcome Outcome, string Message)> DeleteStoragePathAsync(
         string? path,
         bool allowProtected,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool permanent = false)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
             return (DeleteOutcome.Failed, "No path provided.");
         }
 
-        var (outcome, message) = await PathDeletionService.DeleteAsync(path, allowProtected, cancellationToken);
+        var (outcome, message) = await PathDeletionService.DeleteAsync(path, allowProtected, cancellationToken, permanent);
         AppLog.Info($"Delete storage path '{path}': {outcome}. {message}");
         StatusMessage = message;
 

@@ -13,7 +13,7 @@ dotnet publish (Join-Path $repositoryRoot 'DevTools\DevTools.csproj') -c Release
 if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
 if (-not (Test-Path -LiteralPath (Join-Path $app 'DevTools.exe'))) { throw 'Release executable is missing.' }
 $nativeDll = Join-Path $repositoryRoot 'native\devtools_native\target\release\devtools_native.dll'
-if ((Test-Path -LiteralPath $nativeDll) -and -not (Test-Path -LiteralPath (Join-Path $app 'devtools_native.dll'))) {
+if (Test-Path -LiteralPath $nativeDll) {
     Copy-Item -LiteralPath $nativeDll -Destination (Join-Path $app 'devtools_native.dll') -Force
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Start-DevTools.ps1'),(Join-Path $PSScriptRoot 'Update-DevTools.ps1'),(Join-Path $PSScriptRoot 'Install-DevTools.ps1'),(Join-Path $PSScriptRoot 'Register-DevTools.ps1') -Destination $app

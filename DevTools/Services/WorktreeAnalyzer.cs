@@ -269,7 +269,7 @@ public sealed class WorktreeAnalyzer
         }
 
         arguments.Add(item.Path);
-        var result = await RunGitAsync(item.RepositoryPath, arguments, cancellationToken, timeoutSeconds: 600);
+        var result = await RunGitAsync(item.RepositoryPath, arguments, cancellationToken, timeoutSeconds: 30);
         AppLog.Info($"git worktree remove fallback {(force ? "--force " : string.Empty)}{item.Path} => {result.ExitCode}. {result.Error}");
         if (result.ExitCode == 0)
         {
@@ -293,10 +293,20 @@ public sealed class WorktreeAnalyzer
         CancellationToken cancellationToken)
     {
         var clock = Stopwatch.StartNew();
-        var itemByPath = selectedItems.ToDictionary(item => item.Path, StringComparer.OrdinalIgnoreCase);
-        var plan = WorktreeBulkPolicy.Plan(selectedItems.Select(item => item.ToBulkCandidate()));
+        var uniqueItems = new List<WorktreeItem>(selectedItems.Count);
+        var itemByPath = new Dictionary<string, WorktreeItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in selectedItems)
+        {
+            if (itemByPath.TryAdd(item.Path, item))
+            {
+                uniqueItems.Add(item);
+            }
+        }
+
+        var plan = WorktreeBulkPolicy.Plan(uniqueItems.Select(item => item.ToBulkCandidate()));
         var targets = plan.GetApprovedTargets(explicitApprovalGranted)
             .Select(candidate => itemByPath[candidate.Path])
+            .OrderByDescending(item => item.SizeBytes ?? 0)
             .ToList();
 
         var removed = new List<WorktreeItem>();
@@ -309,72 +319,171 @@ public sealed class WorktreeAnalyzer
         var resultsLock = new object();
         var touchedRepos = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        using var gate = new SemaphoreSlim(3, 3);
-        var tasks = targets.Select(async item =>
+        try
         {
-            await gate.WaitAsync(cancellationToken);
-            try
+            var lockedTargets = targets.Where(item => item.IsLocked).ToList();
+            if (lockedTargets.Count > 0)
+            {
+                await Task.WhenAll(lockedTargets.Select(item =>
+                    RunGitAsync(item.RepositoryPath, ["worktree", "unlock", item.Path], cancellationToken)));
+            }
+
+            var missingTargets = new List<WorktreeItem>();
+            var existingTargets = new List<WorktreeItem>();
+            foreach (var item in targets)
+            {
+                if (item.IsMissing || !Directory.Exists(item.Path))
+                {
+                    missingTargets.Add(item);
+                }
+                else
+                {
+                    existingTargets.Add(item);
+                }
+            }
+
+            foreach (var item in missingTargets)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                item.SetRemoving(true);
-                var force = item.IsDirty && explicitApprovalGranted;
-                var (success, message) = await RemoveAsync(
-                    item,
-                    force,
-                    cancellationToken,
-                    deleteBranch: false, // Defer branch delete until after repo prune so git sees worktree gone.
-                    allowUnmergedBranchDelete: false,
-                    pruneImmediately: false);
-
                 lock (resultsLock)
                 {
-                    if (success)
-                    {
-                        removed.Add(item);
-                        bytesFreed += item.SizeBytes ?? 0;
-                        touchedRepos.Add(item.RepositoryPath);
-                    }
-                    else
-                    {
-                        failed.Add((item, message));
-                    }
-
+                    removed.Add(item);
+                    touchedRepos.Add(item.RepositoryPath);
                     completed++;
-                    progress?.Report(new WorktreeBulkProgress(completed, targets.Count, bytesFreed, item.Path));
+                    progress?.Report(new WorktreeBulkProgress(completed, targets.Count, bytesFreed, item.Path, item, Succeeded: true));
                 }
             }
-            catch (OperationCanceledException)
+
+            if (existingTargets.Count > 0)
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                lock (resultsLock)
+                var existingPaths = existingTargets.Select(item => item.Path).ToList();
+                var needsFallback = new List<(WorktreeItem Item, FastDeleteOutcome Outcome)>();
+                var handled = new bool[existingTargets.Count];
+
+                var batchOutcomes = await FastPathDeleter.DeleteBatchAsync(
+                    existingPaths,
+                    keepRoot: false,
+                    onItemCompleted: (idx, outcome) =>
+                    {
+                        if ((uint)idx >= (uint)existingTargets.Count)
+                        {
+                            return;
+                        }
+
+                        var item = existingTargets[idx];
+                        var gone = outcome.RootRemoved || !Directory.Exists(item.Path);
+                        lock (resultsLock)
+                        {
+                            if (handled[idx])
+                            {
+                                return;
+                            }
+
+                            handled[idx] = true;
+                            if (gone)
+                            {
+                                removed.Add(item);
+                                bytesFreed += outcome.BytesFreed > 0 ? outcome.BytesFreed : (item.SizeBytes ?? 0);
+                                touchedRepos.Add(item.RepositoryPath);
+                                completed++;
+                                progress?.Report(new WorktreeBulkProgress(completed, targets.Count, bytesFreed, item.Path, item, Succeeded: true));
+                            }
+                            else
+                            {
+                                needsFallback.Add((item, outcome));
+                            }
+                        }
+                    },
+                    workerCount: 0,
+                    cancellationToken);
+
+                for (var i = 0; i < existingTargets.Count && i < batchOutcomes.Length; i++)
                 {
-                    failed.Add((item, ex.Message));
-                    completed++;
-                    progress?.Report(new WorktreeBulkProgress(completed, targets.Count, bytesFreed, item.Path));
+                    var item = existingTargets[i];
+                    var outcome = batchOutcomes[i];
+                    lock (resultsLock)
+                    {
+                        if (handled[i])
+                        {
+                            continue;
+                        }
+
+                        handled[i] = true;
+                        var gone = outcome.RootRemoved || !Directory.Exists(item.Path);
+                        if (gone)
+                        {
+                            removed.Add(item);
+                            bytesFreed += outcome.BytesFreed > 0 ? outcome.BytesFreed : (item.SizeBytes ?? 0);
+                            touchedRepos.Add(item.RepositoryPath);
+                            completed++;
+                            progress?.Report(new WorktreeBulkProgress(completed, targets.Count, bytesFreed, item.Path, item, Succeeded: true));
+                        }
+                        else if (!cancellationToken.IsCancellationRequested)
+                        {
+                            needsFallback.Add((item, outcome));
+                        }
+                    }
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                foreach (var (item, outcome) in needsFallback)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var force = item.IsDirty && explicitApprovalGranted;
+                    var arguments = new List<string> { "worktree", "remove" };
+                    if (force)
+                    {
+                        arguments.Add("--force");
+                    }
+
+                    arguments.Add(item.Path);
+                    var fallbackResult = await RunGitAsync(item.RepositoryPath, arguments, cancellationToken, timeoutSeconds: 30);
+                    var fallbackGone = fallbackResult.ExitCode == 0 || !Directory.Exists(item.Path);
+
+                    lock (resultsLock)
+                    {
+                        if (fallbackGone)
+                        {
+                            removed.Add(item);
+                            bytesFreed += outcome.BytesFreed > 0 ? outcome.BytesFreed : (item.SizeBytes ?? 0);
+                            touchedRepos.Add(item.RepositoryPath);
+                            completed++;
+                            progress?.Report(new WorktreeBulkProgress(completed, targets.Count, bytesFreed, item.Path, item, Succeeded: true));
+                        }
+                        else
+                        {
+                            var detail = string.IsNullOrWhiteSpace(fallbackResult.Error)
+                                ? $"{outcome.Skipped:N0} locked or protected item(s) remained."
+                                : FirstLine(fallbackResult.Error);
+                            failed.Add((item, $"Could not remove {item.Path}: {detail}"));
+                            completed++;
+                            progress?.Report(new WorktreeBulkProgress(completed, targets.Count, bytesFreed, item.Path, item, Succeeded: false));
+                        }
+                    }
                 }
             }
-            finally
-            {
-                item.SetRemoving(false);
-                gate.Release();
-            }
-        });
-
-        await Task.WhenAll(tasks);
-
-        // Prune once per touched repository (much faster than pruning after every single worktree).
-        foreach (var repoPath in touchedRepos)
+        }
+        finally
         {
-            await RunGitAsync(repoPath, ["worktree", "prune"], CancellationToken.None);
+            List<string> reposToPrune;
+            lock (resultsLock)
+            {
+                reposToPrune = touchedRepos.ToList();
+            }
+
+            if (reposToPrune.Count > 0)
+            {
+                await Task.WhenAll(reposToPrune.Select(repoPath =>
+                    RunGitAsync(repoPath, ["worktree", "prune"], CancellationToken.None)));
+            }
         }
 
-        // Now safely delete branches for removed worktrees if requested and allowed by policy.
+        // Batch delete eligible local branches per repository after worktree prune.
         var branchesDeleted = 0;
-        if (deleteBranches)
+        if (deleteBranches && removed.Count > 0)
         {
+            var branchGroups = new Dictionary<(string RepoPath, bool UseForce), List<string>>();
             foreach (var item in removed)
             {
                 var (allowed, useForce, _) = WorktreeBulkPolicy.EvaluateBranchDeletion(
@@ -386,16 +495,61 @@ public sealed class WorktreeAnalyzer
                     continue;
                 }
 
-                var branchFlag = useForce ? "-D" : "-d";
-                var branchResult = await RunGitAsync(item.RepositoryPath, ["branch", branchFlag, item.Branch], CancellationToken.None);
-                if (branchResult.ExitCode == 0)
+                var key = (item.RepositoryPath, useForce);
+                if (!branchGroups.TryGetValue(key, out var list))
                 {
-                    branchesDeleted++;
+                    list = [];
+                    branchGroups[key] = list;
+                }
+
+                if (!list.Contains(item.Branch, StringComparer.OrdinalIgnoreCase))
+                {
+                    list.Add(item.Branch);
                 }
             }
+
+            var branchTasks = branchGroups.Select(async kvp =>
+            {
+                var (repoPath, useForce) = kvp.Key;
+                var branches = kvp.Value;
+                var flag = useForce ? "-D" : "-d";
+                var deletedInGroup = 0;
+
+                const int chunkSize = 50;
+                for (var i = 0; i < branches.Count; i += chunkSize)
+                {
+                    var chunk = branches.GetRange(i, Math.Min(chunkSize, branches.Count - i));
+                    var args = new List<string>(chunk.Count + 2) { "branch", flag };
+                    args.AddRange(chunk);
+                    var batchRes = await RunGitAsync(repoPath, args, CancellationToken.None);
+                    if (batchRes.ExitCode == 0)
+                    {
+                        deletedInGroup += chunk.Count;
+                    }
+                    else
+                    {
+                        foreach (var branch in chunk)
+                        {
+                            var single = await RunGitAsync(repoPath, ["branch", flag, branch], CancellationToken.None);
+                            if (single.ExitCode == 0)
+                            {
+                                deletedInGroup++;
+                            }
+                        }
+                    }
+                }
+
+                return deletedInGroup;
+            });
+
+            var counts = await Task.WhenAll(branchTasks);
+            branchesDeleted = counts.Sum();
         }
 
         clock.Stop();
+        AppLog.Info(
+            $"Bulk worktree remove finished: {removed.Count}/{targets.Count} removed ({CleanupRules.FormatBytes(bytesFreed)}), " +
+            $"{failed.Count} failed, {branchesDeleted} branch(es) deleted in {clock.Elapsed.TotalSeconds:F2}s.");
         return new WorktreeBulkResult(removed, failed, skippedUnsafe, bytesFreed, branchesDeleted, clock.Elapsed);
     }
 
@@ -1590,7 +1744,13 @@ public sealed record WorktreeSnapshot(DateTimeOffset CapturedAt, IReadOnlyList<W
 
 public sealed record WorktreeProgress(string StatusText, IReadOnlyList<WorktreeItem> Items, bool IsCompleted);
 
-public sealed record WorktreeBulkProgress(int Completed, int Total, long BytesFreed, string CurrentPath);
+public sealed record WorktreeBulkProgress(
+    int Completed,
+    int Total,
+    long BytesFreed,
+    string CurrentPath,
+    WorktreeItem? CompletedItem = null,
+    bool Succeeded = false);
 
 public sealed record WorktreeBulkResult(
     IReadOnlyList<WorktreeItem> Removed,

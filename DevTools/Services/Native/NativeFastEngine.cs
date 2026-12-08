@@ -79,7 +79,7 @@ public sealed record NativeWalkOutcome(
 public static class NativeFastEngine
 {
     private const string DllName = "devtools_native.dll";
-    private const uint ExpectedApiVersion = 2;
+    private const uint ExpectedApiVersion = 3;
     private static readonly Lazy<bool> Available = new(ProbeNativeLibrary);
 
     public static bool IsAvailable => OperatingSystem.IsWindows() && Available.Value;
@@ -152,6 +152,121 @@ public static class NativeFastEngine
                     UsedNative: true,
                     clock.Elapsed);
             }
+        }
+        finally
+        {
+            cancelHandle.Free();
+        }
+    }
+
+    public static unsafe FastDeleteOutcome[]? TryDeletePathsBatchNative(
+        IReadOnlyList<string> paths,
+        bool keepRoot = false,
+        Action<int, FastDeleteOutcome>? onItemCompleted = null,
+        int workerCount = 0,
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsAvailable || paths.Count == 0)
+        {
+            return null;
+        }
+
+        var count = paths.Count;
+        var offsets = new uint[count + 1];
+        var totalChars = 0;
+        for (var i = 0; i < count; i++)
+        {
+            offsets[i] = (uint)totalChars;
+            totalChars += paths[i]?.Length ?? 0;
+        }
+        offsets[count] = (uint)totalChars;
+
+        var concat = new char[Math.Max(1, totalChars)];
+        var cursor = 0;
+        for (var i = 0; i < count; i++)
+        {
+            var p = paths[i];
+            if (!string.IsNullOrEmpty(p))
+            {
+                p.CopyTo(0, concat, cursor, p.Length);
+                cursor += p.Length;
+            }
+        }
+
+        var clock = Stopwatch.StartNew();
+        var rawResults = new NativeFastDeleteResult[count];
+        var cancelFlag = new byte[1];
+        var cancelHandle = GCHandle.Alloc(cancelFlag, GCHandleType.Pinned);
+        using var registration = cancellationToken.Register(() => Volatile.Write(ref cancelFlag[0], 1));
+
+        BatchDeleteProgressDelegate? cbDelegate = null;
+        IntPtr cbPtr = IntPtr.Zero;
+        if (onItemCompleted is not null)
+        {
+            cbDelegate = (index, resultPtr, _) =>
+            {
+                try
+                {
+                    if (resultPtr is not null)
+                    {
+                        var r = *resultPtr;
+                        var itemOutcome = new FastDeleteOutcome(
+                            (long)r.FilesDeleted,
+                            (long)r.DirsDeleted,
+                            (long)r.BytesFreed,
+                            (long)r.Skipped,
+                            r.RootRemoved != 0,
+                            (int)r.LastError,
+                            UsedNative: true,
+                            clock.Elapsed);
+                        onItemCompleted((int)index, itemOutcome);
+                    }
+                }
+                catch
+                {
+                }
+            };
+            cbPtr = Marshal.GetFunctionPointerForDelegate(cbDelegate);
+        }
+
+        try
+        {
+            fixed (char* concatPtr = concat)
+            fixed (uint* offsetsPtr = offsets)
+            fixed (NativeFastDeleteResult* resultsPtr = rawResults)
+            {
+                dt_fast_delete_paths_batch(
+                    (ushort*)concatPtr,
+                    (uint)totalChars,
+                    offsetsPtr,
+                    (uint)count,
+                    keepRoot ? 1u : 0u,
+                    (uint)Math.Max(0, workerCount),
+                    (byte*)cancelHandle.AddrOfPinnedObject(),
+                    resultsPtr,
+                    cbPtr,
+                    IntPtr.Zero);
+            }
+
+            GC.KeepAlive(cbDelegate);
+            clock.Stop();
+
+            var outcomes = new FastDeleteOutcome[count];
+            for (var i = 0; i < count; i++)
+            {
+                var r = rawResults[i];
+                outcomes[i] = new FastDeleteOutcome(
+                    (long)r.FilesDeleted,
+                    (long)r.DirsDeleted,
+                    (long)r.BytesFreed,
+                    (long)r.Skipped,
+                    r.RootRemoved != 0,
+                    (int)r.LastError,
+                    UsedNative: true,
+                    clock.Elapsed);
+            }
+
+            return outcomes;
         }
         finally
         {
@@ -805,6 +920,9 @@ public static class NativeFastEngine
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private unsafe delegate void BatchDeleteProgressDelegate(uint index, NativeFastDeleteResult* result, IntPtr userData);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void BatchMeasureProgressDelegate(uint index, ulong totalBytes, IntPtr userData);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -820,6 +938,19 @@ public static class NativeFastEngine
         uint keepRoot,
         uint workerCount,
         byte* cancelPtr);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void dt_fast_delete_paths_batch(
+        ushort* pathsUtf16,
+        uint totalU16Len,
+        uint* pathOffsets,
+        uint count,
+        uint keepRoot,
+        uint workerCount,
+        byte* cancelPtr,
+        NativeFastDeleteResult* resultsOut,
+        IntPtr progressCb,
+        IntPtr userData);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern unsafe IntPtr dt_fast_walk_tree(

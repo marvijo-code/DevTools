@@ -320,8 +320,10 @@ public static class ProjectCleanerService
             }
         }
 
-        // Skip any target that is already inside another target (nested artifacts).
-        var filteredTargets = FilterNonOverlappingPaths(targets);
+        // Skip any target that is already inside another target (nested artifacts), and delete largest first.
+        var filteredTargets = FilterNonOverlappingPaths(targets)
+            .OrderByDescending(a => a.SizeBytes)
+            .ToList();
 
         var completed = 0;
         var deletedFolders = 0;
@@ -330,17 +332,27 @@ public static class ProjectCleanerService
         var failed = new List<(string Path, string Error)>();
         var sync = new object();
 
-        using var gate = new SemaphoreSlim(4, 4);
-        var tasks = filteredTargets.Select(async artifact =>
+        if (filteredTargets.Count > 0)
         {
-            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            var handled = new bool[filteredTargets.Count];
+            var paths = filteredTargets.Select(a => a.Path).ToList();
+
+            void RecordOutcome(int idx, FastDeleteOutcome outcome)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var outcome = await FastPathDeleter.DeleteAsync(artifact.Path, keepRoot: false, workerCount: 0, cancellationToken)
-                    .ConfigureAwait(false);
+                if ((uint)idx >= (uint)filteredTargets.Count)
+                {
+                    return;
+                }
+
+                var artifact = filteredTargets[idx];
                 lock (sync)
                 {
+                    if (handled[idx])
+                    {
+                        return;
+                    }
+
+                    handled[idx] = true;
                     completed++;
                     filesDeleted += outcome.FilesDeleted;
                     bytesFreed += outcome.BytesFreed > 0 ? outcome.BytesFreed : (outcome.RootRemoved ? artifact.SizeBytes : 0);
@@ -356,26 +368,25 @@ public static class ProjectCleanerService
                     progress?.Report(new ProjectCleanProgress(completed, filteredTargets.Count, bytesFreed, artifact.Path));
                 }
             }
-            catch (OperationCanceledException)
+
+            var outcomes = await FastPathDeleter.DeleteBatchAsync(
+                paths,
+                keepRoot: false,
+                onItemCompleted: RecordOutcome,
+                workerCount: 0,
+                cancellationToken).ConfigureAwait(false);
+
+            for (var i = 0; i < filteredTargets.Count && i < outcomes.Length; i++)
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                lock (sync)
+                if (!handled[i])
                 {
-                    completed++;
-                    failed.Add((artifact.Path, ex.Message));
-                    progress?.Report(new ProjectCleanProgress(completed, filteredTargets.Count, bytesFreed, artifact.Path));
+                    RecordOutcome(i, outcomes[i]);
                 }
             }
-            finally
-            {
-                gate.Release();
-            }
-        });
 
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
         clock.Stop();
         AppLog.Info($"Project clean finished: {deletedFolders}/{filteredTargets.Count} folder(s), {filesDeleted:N0} files, {CleanupRules.FormatBytes(bytesFreed)} in {clock.Elapsed.TotalSeconds:F2}s.");
         return new ProjectCleanResult(selectedProjects.Count, deletedFolders, filesDeleted, bytesFreed, failed, clock.Elapsed);

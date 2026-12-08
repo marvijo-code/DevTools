@@ -1,9 +1,19 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use crate::win32::*;
+
+const FILE_DISPOSITION_INFORMATION_LEGACY_CLASS: ULONG = 13;
+const FILE_SHARD_THRESHOLD: usize = 64;
+const FILE_SHARD_CHUNK_SIZE: usize = 64;
+const DIR_QUERY_BUF_SIZE: usize = 64 * 1024;
+const LARGE_FILE_SORT_THRESHOLD: u64 = 64 * 1024;
+
+static ACTIVE_DELETE_OPS: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
 #[derive(Default, Debug, Clone, Copy)]
@@ -16,43 +26,419 @@ pub struct FastDeleteResult {
     pub last_error: u32,
 }
 
-struct DirQueue {
-    items: Mutex<VecDeque<Vec<u16>>>,
+pub type BatchDeleteProgressCb =
+    unsafe extern "C" fn(index: u32, result: *const FastDeleteResult, user_data: *mut c_void);
+
+struct ActiveOpGuard;
+impl ActiveOpGuard {
+    fn enter() -> (Self, usize) {
+        let prev = ACTIVE_DELETE_OPS.fetch_add(1, Ordering::AcqRel);
+        (Self, prev + 1)
+    }
+}
+impl Drop for ActiveOpGuard {
+    fn drop(&mut self) {
+        ACTIVE_DELETE_OPS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn pick_worker_count(requested: usize, active_ops: usize) -> usize {
+    if requested > 0 {
+        return requested.clamp(1, 24);
+    }
+    let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    if active_ops <= 1 {
+        cores.clamp(6, 12)
+    } else {
+        (cores / 2).clamp(4, 6)
+    }
+}
+
+#[inline]
+fn ntstatus_to_win32(status: NTSTATUS) -> DWORD {
+    unsafe { RtlNtStatusToDosError(status) }
+}
+
+#[inline]
+fn is_already_gone_status(status: NTSTATUS) -> bool {
+    status == STATUS_OBJECT_NAME_NOT_FOUND
+        || status == STATUS_OBJECT_PATH_NOT_FOUND
+        || status == STATUS_DELETE_PENDING
+}
+
+/// Sets POSIX + ignore-readonly delete disposition on an open handle, falling back to legacy
+/// `FileDispositionInformation` on filesystems that do not support `FileDispositionInformationEx`.
+#[inline]
+unsafe fn set_delete_disposition(handle: HANDLE) -> NTSTATUS {
+    let mut iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    let info = FILE_DISPOSITION_INFO_EX_STRUCT {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let st = NtSetInformationFile(
+        handle,
+        &mut iosb,
+        &info as *const _ as LPCVOID,
+        std::mem::size_of::<FILE_DISPOSITION_INFO_EX_STRUCT>() as ULONG,
+        FILE_DISPOSITION_INFORMATION_EX_CLASS,
+    );
+    if st >= 0 || st == STATUS_DIRECTORY_NOT_EMPTY || st == STATUS_ACCESS_DENIED || st == STATUS_SHARING_VIOLATION {
+        return st;
+    }
+    // Fallback for FAT32/exFAT/SMB shares that do not implement FileDispositionInformationEx.
+    let legacy_delete: u8 = 1;
+    NtSetInformationFile(
+        handle,
+        &mut iosb,
+        &legacy_delete as *const u8 as LPCVOID,
+        1,
+        FILE_DISPOSITION_INFORMATION_LEGACY_CLASS,
+    )
+}
+
+/// Deletes a file relative to an open parent directory handle (`RootDirectory`).
+#[inline]
+unsafe fn delete_file_relative(parent_handle: HANDLE, name: &[u16]) -> Result<(), DWORD> {
+    let mut us = UNICODE_STRING {
+        Length: (name.len() * 2) as USHORT,
+        MaximumLength: (name.len() * 2) as USHORT,
+        Buffer: name.as_ptr() as *mut u16,
+    };
+    let mut oa = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as ULONG,
+        RootDirectory: parent_handle,
+        ObjectName: &mut us,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null_mut(),
+        SecurityQualityOfService: std::ptr::null_mut(),
+    };
+
+    let base_opts = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_OPEN_NO_RECALL;
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let mut iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    let mut st = NtOpenFile(&mut handle, DELETE, &mut oa, &mut iosb, FILE_SHARE_ALL, base_opts);
+
+    if st == STATUS_ACCESS_DENIED {
+        st = NtOpenFile(
+            &mut handle,
+            DELETE,
+            &mut oa,
+            &mut iosb,
+            FILE_SHARE_ALL,
+            base_opts | FILE_OPEN_FOR_BACKUP_INTENT,
+        );
+    } else if st == STATUS_SHARING_VIOLATION {
+        thread::yield_now();
+        st = NtOpenFile(&mut handle, DELETE, &mut oa, &mut iosb, FILE_SHARE_ALL, base_opts);
+    }
+
+    if st < 0 {
+        if is_already_gone_status(st) {
+            return Ok(());
+        }
+        return Err(ntstatus_to_win32(st));
+    }
+
+    let st_del = set_delete_disposition(handle);
+    NtClose(handle);
+
+    if st_del >= 0 || is_already_gone_status(st_del) {
+        return Ok(());
+    }
+    Err(ntstatus_to_win32(st_del))
+}
+
+/// Unlinks a directory reparse point (junction or directory symlink) relative to `parent_handle`
+/// WITHOUT ever recursing into its target.
+#[inline]
+unsafe fn unlink_reparse_dir_relative(parent_handle: HANDLE, name: &[u16]) -> Result<(), DWORD> {
+    let mut us = UNICODE_STRING {
+        Length: (name.len() * 2) as USHORT,
+        MaximumLength: (name.len() * 2) as USHORT,
+        Buffer: name.as_ptr() as *mut u16,
+    };
+    let mut oa = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as ULONG,
+        RootDirectory: parent_handle,
+        ObjectName: &mut us,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null_mut(),
+        SecurityQualityOfService: std::ptr::null_mut(),
+    };
+
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let mut iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    let opts = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT;
+    let st = NtOpenFile(&mut handle, DELETE, &mut oa, &mut iosb, FILE_SHARE_ALL, opts);
+    if st < 0 {
+        if is_already_gone_status(st) {
+            return Ok(());
+        }
+        return Err(ntstatus_to_win32(st));
+    }
+
+    let st_del = set_delete_disposition(handle);
+    NtClose(handle);
+
+    if st_del >= 0 || is_already_gone_status(st_del) {
+        return Ok(());
+    }
+    Err(ntstatus_to_win32(st_del))
+}
+
+fn delete_standalone_file(path_nul: &[u16], attrs: DWORD) -> Result<(), DWORD> {
+    unsafe {
+        let handle = CreateFileW(
+            path_nul.as_ptr(),
+            DELETE,
+            FILE_SHARE_ALL,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
+            std::ptr::null_mut(),
+        );
+        if handle != INVALID_HANDLE_VALUE {
+            let st = set_delete_disposition(handle);
+            CloseHandle(handle);
+            if st >= 0 || is_already_gone_status(st) {
+                return Ok(());
+            }
+        }
+        if (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN)) != 0 {
+            SetFileAttributesW(path_nul.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+        }
+        if DeleteFileW(path_nul.as_ptr()) != 0 {
+            return Ok(());
+        }
+        let err = GetLastError();
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return Ok(());
+        }
+        Err(err)
+    }
+}
+
+fn remove_standalone_dir_or_reparse(path_nul: &[u16], attrs: DWORD) -> Result<(), DWORD> {
+    unsafe {
+        let handle = CreateFileW(
+            path_nul.as_ptr(),
+            DELETE,
+            FILE_SHARE_ALL,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        );
+        if handle != INVALID_HANDLE_VALUE {
+            let st = set_delete_disposition(handle);
+            CloseHandle(handle);
+            if st >= 0 || is_already_gone_status(st) {
+                return Ok(());
+            }
+        }
+        if (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM)) != 0 {
+            SetFileAttributesW(path_nul.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+        }
+        if RemoveDirectoryW(path_nul.as_ptr()) != 0 {
+            return Ok(());
+        }
+        let err = GetLastError();
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return Ok(());
+        }
+        Err(err)
+    }
+}
+
+struct RootState {
+    index: usize,
+    files_deleted: AtomicU64,
+    dirs_deleted: AtomicU64,
+    bytes_freed: AtomicU64,
+    skipped: AtomicU64,
+    root_removed: AtomicU32,
+    last_error: AtomicU32,
+    completed: AtomicBool,
+    results_ptr: usize,
+    results_len: usize,
+    progress_cb: Option<BatchDeleteProgressCb>,
+    user_data: usize,
+}
+
+impl RootState {
+    fn record_error(&self, err: DWORD) {
+        if err != 0 {
+            let _ = self.last_error.compare_exchange(0, err, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> FastDeleteResult {
+        FastDeleteResult {
+            files_deleted: self.files_deleted.load(Ordering::Relaxed),
+            dirs_deleted: self.dirs_deleted.load(Ordering::Relaxed),
+            bytes_freed: self.bytes_freed.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            root_removed: self.root_removed.load(Ordering::Relaxed),
+            last_error: self.last_error.load(Ordering::Relaxed),
+        }
+    }
+
+    fn mark_finished(&self) {
+        if self.completed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let res = self.snapshot();
+        if self.results_ptr != 0 && self.index < self.results_len {
+            unsafe {
+                let slot = (self.results_ptr as *mut FastDeleteResult).add(self.index);
+                *slot = res;
+            }
+        }
+        if let Some(cb) = self.progress_cb {
+            unsafe {
+                cb(self.index as u32, &res as *const FastDeleteResult, self.user_data as *mut c_void);
+            }
+        }
+    }
+}
+
+struct DirNode {
+    handle: AtomicUsize,
+    remaining_children: AtomicUsize,
+    parent: Option<Arc<DirNode>>,
+    root: Arc<RootState>,
+    delete_on_finish: bool,
+    is_root_dir: bool,
+}
+
+impl Drop for DirNode {
+    fn drop(&mut self) {
+        let raw = self.handle.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            unsafe {
+                NtClose(raw as HANDLE);
+            }
+        }
+    }
+}
+
+impl DirNode {
+    #[inline]
+    fn raw_handle(&self) -> HANDLE {
+        self.handle.load(Ordering::Acquire) as HANDLE
+    }
+
+    fn complete_child(self: &Arc<Self>, canceled: bool) {
+        if self.remaining_children.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+
+        let mut current: Option<Arc<DirNode>> = Some(Arc::clone(self));
+        while let Some(node) = current {
+            let raw = node.handle.swap(0, Ordering::AcqRel);
+            if raw != 0 {
+                let h = raw as HANDLE;
+                if node.delete_on_finish && !canceled {
+                    let mut st = unsafe { set_delete_disposition(h) };
+                    if st == STATUS_DIRECTORY_NOT_EMPTY {
+                        for _ in 0..2 {
+                            thread::sleep(Duration::from_millis(5));
+                            st = unsafe { set_delete_disposition(h) };
+                            if st >= 0 || st != STATUS_DIRECTORY_NOT_EMPTY {
+                                break;
+                            }
+                        }
+                    }
+                    unsafe {
+                        NtClose(h);
+                    }
+                    if st >= 0 || is_already_gone_status(st) {
+                        node.root.dirs_deleted.fetch_add(1, Ordering::Relaxed);
+                        if node.is_root_dir {
+                            node.root.root_removed.store(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        node.root.skipped.fetch_add(1, Ordering::Relaxed);
+                        node.root.record_error(ntstatus_to_win32(st));
+                    }
+                } else {
+                    unsafe {
+                        NtClose(h);
+                    }
+                }
+            }
+
+            if node.is_root_dir {
+                node.root.mark_finished();
+                break;
+            }
+
+            if let Some(ref parent) = node.parent {
+                if parent.remaining_children.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    current = Some(Arc::clone(parent));
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+enum WorkItem {
+    OpenDir(Arc<DirNode>),
+    SubDir {
+        parent: Arc<DirNode>,
+        name: Vec<u16>,
+    },
+    FileShard {
+        dir: Arc<DirNode>,
+        files: Vec<(Vec<u16>, u64)>,
+    },
+}
+
+struct WorkQueue {
+    items: Mutex<VecDeque<WorkItem>>,
     cv: Condvar,
     active: AtomicUsize,
     closed: AtomicBool,
 }
 
-impl DirQueue {
-    fn new() -> Self {
+impl WorkQueue {
+    fn new(initial: VecDeque<WorkItem>) -> Self {
+        let len = initial.len();
         Self {
-            items: Mutex::new(VecDeque::with_capacity(4096)),
+            items: Mutex::new(initial),
             cv: Condvar::new(),
-            active: AtomicUsize::new(0),
-            closed: AtomicBool::new(false),
+            active: AtomicUsize::new(len),
+            closed: AtomicBool::new(len == 0),
         }
     }
 
-    fn push(&self, dir: Vec<u16>) {
-        self.active.fetch_add(1, Ordering::AcqRel);
-        let mut guard = self.items.lock().unwrap();
-        guard.push_back(dir);
-        self.cv.notify_one();
-    }
-
-    fn push_batch(&self, mut dirs: Vec<Vec<u16>>) {
-        if dirs.is_empty() {
+    fn push_batch(&self, mut batch: Vec<WorkItem>) {
+        if batch.is_empty() {
             return;
         }
-        self.active.fetch_add(dirs.len(), Ordering::AcqRel);
+        self.active.fetch_add(batch.len(), Ordering::AcqRel);
         let mut guard = self.items.lock().unwrap();
-        for d in dirs.drain(..) {
-            guard.push_back(d);
+        for item in batch.drain(..) {
+            guard.push_back(item);
         }
         self.cv.notify_all();
     }
 
-    fn pop(&self, cancel: &AtomicBool) -> Option<Vec<u16>> {
+    fn pop(&self, cancel: &AtomicBool) -> Option<WorkItem> {
         let mut guard = self.items.lock().unwrap();
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -79,100 +465,14 @@ impl DirQueue {
     }
 }
 
-/// Fast single-call POSIX/NTFS delete using SetFileInformationByHandle(FileDispositionInfoEx)
-/// with POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE, falling back to SetFileAttributesW + DeleteFileW.
-#[inline]
-fn delete_file_fast(path_nul: &[u16], attrs: DWORD) -> Result<(), DWORD> {
-    unsafe {
-        // Fast path on Windows 10 1809+: one kernel open+disposition call handles read-only files
-        // and immediately unlinks the directory entry under POSIX semantics.
-        let handle = CreateFileW(
-            path_nul.as_ptr(),
-            DELETE,
-            FILE_SHARE_ALL,
-            std::ptr::null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
-            std::ptr::null_mut(),
-        );
-        if handle != INVALID_HANDLE_VALUE {
-            let info = FILE_DISPOSITION_INFO_EX_STRUCT {
-                Flags: FILE_DISPOSITION_FLAG_DELETE
-                    | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
-                    | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-            };
-            let ok = SetFileInformationByHandle(
-                handle,
-                FILE_DISPOSITION_INFO_EX,
-                &info as *const _ as LPCVOID,
-                std::mem::size_of::<FILE_DISPOSITION_INFO_EX_STRUCT>() as DWORD,
-            );
-            CloseHandle(handle);
-            if ok != 0 {
-                return Ok(());
-            }
-        }
-
-        // Fallback: clear readonly/system/hidden if set, then DeleteFileW.
-        if (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN)) != 0
-        {
-            SetFileAttributesW(path_nul.as_ptr(), FILE_ATTRIBUTE_NORMAL);
-        }
-        if DeleteFileW(path_nul.as_ptr()) != 0 {
-            return Ok(());
-        }
-        let err = GetLastError();
-        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-            return Ok(());
-        }
-        if err == ERROR_ACCESS_DENIED {
-            SetFileAttributesW(path_nul.as_ptr(), FILE_ATTRIBUTE_NORMAL);
-            if DeleteFileW(path_nul.as_ptr()) != 0 {
-                return Ok(());
-            }
-            return Err(GetLastError());
-        }
-        Err(err)
-    }
-}
-
-/// Removes an empty directory OR a directory reparse point (junction / directory symlink)
-/// WITHOUT ever recursing into the reparse point's target.
-#[inline]
-fn remove_dir_or_reparse_fast(path_nul: &[u16], attrs: DWORD) -> Result<(), DWORD> {
-    unsafe {
-        if (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM)) != 0 {
-            SetFileAttributesW(path_nul.as_ptr(), FILE_ATTRIBUTE_NORMAL);
-        }
-        if RemoveDirectoryW(path_nul.as_ptr()) != 0 {
-            return Ok(());
-        }
-        let err = GetLastError();
-        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-            return Ok(());
-        }
-        if err == ERROR_ACCESS_DENIED {
-            SetFileAttributesW(path_nul.as_ptr(), FILE_ATTRIBUTE_NORMAL);
-            if RemoveDirectoryW(path_nul.as_ptr()) != 0 {
-                return Ok(());
-            }
-            return Err(GetLastError());
-        }
-        Err(err)
-    }
-}
-
-/// Deletes a file, directory junction, or entire directory tree using a multi-threaded worker pool.
-/// If `keep_root` is true, empties the directory's contents while keeping the root folder itself.
-pub fn fast_delete(
+fn open_root_dir_node(
     path_utf16: &[u16],
     keep_root: bool,
-    worker_count: usize,
-    cancel_flag: Option<&AtomicBool>,
-) -> FastDeleteResult {
-    let mut result = FastDeleteResult::default();
+    root_state: Arc<RootState>,
+) -> Option<Arc<DirNode>> {
     if path_utf16.is_empty() {
-        return result;
+        root_state.mark_finished();
+        return None;
     }
 
     let root_nul = to_extended_wide(path_utf16);
@@ -180,349 +480,697 @@ pub fn fast_delete(
     if root_attrs == u32::MAX {
         let err = unsafe { GetLastError() };
         if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-            result.root_removed = if keep_root { 0 } else { 1 };
+            if !keep_root {
+                root_state.root_removed.store(1, Ordering::Relaxed);
+            }
         } else {
-            result.last_error = err;
-            result.skipped = 1;
+            root_state.record_error(err);
+            root_state.skipped.fetch_add(1, Ordering::Relaxed);
         }
-        return result;
+        root_state.mark_finished();
+        return None;
     }
 
     let is_dir = (root_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
     let is_reparse = (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
-    // Single file
     if !is_dir {
-        if keep_root {
-            return result;
-        }
-        match delete_file_fast(&root_nul, root_attrs) {
-            Ok(()) => {
-                result.files_deleted = 1;
-                result.root_removed = 1;
+        if !keep_root {
+            match delete_standalone_file(&root_nul, root_attrs) {
+                Ok(()) => {
+                    root_state.files_deleted.fetch_add(1, Ordering::Relaxed);
+                    root_state.root_removed.store(1, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    root_state.skipped.fetch_add(1, Ordering::Relaxed);
+                    root_state.record_error(err);
+                }
             }
-            Err(err) => {
-                result.skipped = 1;
-                result.last_error = err;
-            }
         }
-        return result;
+        root_state.mark_finished();
+        return None;
     }
 
-    // Directory junction or symlink: unlink ONLY the reparse point, never touch target contents!
     if is_reparse {
-        if keep_root {
-            return result;
-        }
-        match remove_dir_or_reparse_fast(&root_nul, root_attrs) {
-            Ok(()) => {
-                result.dirs_deleted = 1;
-                result.root_removed = 1;
+        if !keep_root {
+            match remove_standalone_dir_or_reparse(&root_nul, root_attrs) {
+                Ok(()) => {
+                    root_state.dirs_deleted.fetch_add(1, Ordering::Relaxed);
+                    root_state.root_removed.store(1, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    root_state.skipped.fetch_add(1, Ordering::Relaxed);
+                    root_state.record_error(err);
+                }
             }
-            Err(err) => {
-                result.skipped = 1;
-                result.last_error = err;
-            }
         }
-        return result;
+        root_state.mark_finished();
+        return None;
     }
 
-    // Strip trailing NUL for building child paths.
-    let root_no_nul = root_nul[..root_nul.len() - 1].to_vec();
-
-    let workers = if worker_count == 0 {
-        let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-        cores.clamp(4, 24)
-    } else {
-        worker_count.clamp(1, 32)
+    let mut nt_path = to_nt_path(path_utf16);
+    let mut us = UNICODE_STRING {
+        Length: (nt_path.len() * 2) as USHORT,
+        MaximumLength: (nt_path.len() * 2) as USHORT,
+        Buffer: nt_path.as_mut_ptr(),
     };
+    let mut oa = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as ULONG,
+        RootDirectory: std::ptr::null_mut(),
+        ObjectName: &mut us,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null_mut(),
+        SecurityQualityOfService: std::ptr::null_mut(),
+    };
+    let access = if keep_root {
+        FILE_LIST_DIRECTORY | SYNCHRONIZE
+    } else {
+        FILE_LIST_DIRECTORY | DELETE | SYNCHRONIZE
+    };
+    let opts = FILE_DIRECTORY_FILE
+        | FILE_SYNCHRONOUS_IO_NONALERT
+        | FILE_OPEN_REPARSE_POINT
+        | FILE_OPEN_FOR_BACKUP_INTENT;
 
-    let queue = Arc::new(DirQueue::new());
-    let local_cancel = Arc::new(AtomicBool::new(false));
-    let files_deleted = Arc::new(AtomicU64::new(0));
-    let dirs_deleted = Arc::new(AtomicU64::new(0));
-    let bytes_freed = Arc::new(AtomicU64::new(0));
-    let skipped = Arc::new(AtomicU64::new(0));
-    let last_error = Arc::new(AtomicU64::new(0));
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let mut iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    let st = unsafe { NtOpenFile(&mut handle, access, &mut oa, &mut iosb, FILE_SHARE_ALL, opts) };
+    if st < 0 {
+        if is_already_gone_status(st) {
+            if !keep_root {
+                root_state.root_removed.store(1, Ordering::Relaxed);
+            }
+        } else {
+            root_state.skipped.fetch_add(1, Ordering::Relaxed);
+            root_state.record_error(ntstatus_to_win32(st));
+        }
+        root_state.mark_finished();
+        return None;
+    }
 
-    // All discovered subdirectories (without trailing NUL), stored with their depth for bottom-up removal.
-    let discovered_dirs: Arc<Mutex<Vec<(u32, Vec<u16>, DWORD)>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(1024)));
+    Some(Arc::new(DirNode {
+        handle: AtomicUsize::new(handle as usize),
+        remaining_children: AtomicUsize::new(1),
+        parent: None,
+        root: root_state,
+        delete_on_finish: !keep_root,
+        is_root_dir: true,
+    }))
+}
 
-    queue.push(root_no_nul.clone());
+fn process_dir_node(
+    dir: &Arc<DirNode>,
+    query_buf: &mut [u8],
+    queue: &WorkQueue,
+    is_canceled: &impl Fn() -> bool,
+) {
+    let dir_handle = dir.raw_handle();
+    if dir_handle.is_null() {
+        dir.complete_child(is_canceled());
+        return;
+    }
 
-    let mut handles = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let queue = Arc::clone(&queue);
-        let cancel = Arc::clone(&local_cancel);
-        let files_deleted = Arc::clone(&files_deleted);
-        let dirs_deleted = Arc::clone(&dirs_deleted);
-        let bytes_freed = Arc::clone(&bytes_freed);
-        let skipped = Arc::clone(&skipped);
-        let last_error = Arc::clone(&last_error);
-        let discovered_dirs = Arc::clone(&discovered_dirs);
-        let ext_cancel_ptr = cancel_flag.map(|c| c as *const AtomicBool as usize).unwrap_or(0);
+    let mut subdirs: Vec<Vec<u16>> = Vec::new();
+    let mut files: Vec<(Vec<u16>, u64)> = Vec::new();
+    let mut has_large_file = false;
+    let mut local_files: u64 = 0;
+    let mut local_dirs: u64 = 0;
+    let mut local_bytes: u64 = 0;
+    let mut local_skipped: u64 = 0;
+    let mut local_err: DWORD = 0;
 
-        handles.push(thread::spawn(move || {
-            let mut pattern = Vec::with_capacity(512);
-            let mut child_buf = Vec::with_capacity(512);
-            let mut local_subdirs: Vec<Vec<u16>> = Vec::with_capacity(64);
-            let mut local_record: Vec<(u32, Vec<u16>, DWORD)> = Vec::with_capacity(64);
-            let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
-            let mut local_files: u64 = 0;
-            let mut local_dirs: u64 = 0;
-            let mut local_bytes: u64 = 0;
-            let mut local_skipped: u64 = 0;
-            let mut local_err: u32 = 0;
-
-            let is_canceled = || -> bool {
-                if cancel.load(Ordering::Relaxed) {
-                    return true;
+    let mut restart: u8 = 1;
+    loop {
+        if is_canceled() {
+            break;
+        }
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let st = unsafe {
+            NtQueryDirectoryFile(
+                dir_handle,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut iosb,
+                query_buf.as_mut_ptr() as LPVOID,
+                query_buf.len() as ULONG,
+                FILE_DIRECTORY_INFORMATION_CLASS,
+                0,
+                std::ptr::null_mut(),
+                restart,
+            )
+        };
+        restart = 0;
+        if st == STATUS_NO_MORE_FILES || iosb.Information == 0 {
+            break;
+        }
+        if st < 0 {
+            if !is_already_gone_status(st) {
+                local_skipped += 1;
+                if local_err == 0 {
+                    local_err = ntstatus_to_win32(st);
                 }
-                if ext_cancel_ptr != 0 {
-                    let ext = unsafe { &*(ext_cancel_ptr as *const AtomicBool) };
-                    if ext.load(Ordering::Relaxed) {
-                        cancel.store(true, Ordering::Relaxed);
-                        return true;
-                    }
-                }
-                false
-            };
+            }
+            break;
+        }
 
-            while let Some(dir_path) = queue.pop(&cancel) {
-                if is_canceled() {
-                    queue.complete_one();
-                    break;
-                }
+        let mut offset = 0usize;
+        loop {
+            if is_canceled() {
+                break;
+            }
+            let entry = unsafe { &*(query_buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION) };
+            let name_len = (entry.FileNameLength as usize) / 2;
+            let name_ptr = std::ptr::addr_of!(entry.FileName) as *const u16;
+            let name = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
 
-                // Build pattern: `<dir_path>\*\0`
-                pattern.clear();
-                pattern.extend_from_slice(&dir_path);
-                if !pattern.ends_with(&[b'\\' as u16]) {
-                    pattern.push(b'\\' as u16);
-                }
-                pattern.push(b'*' as u16);
-                pattern.push(0);
-
-                let find_handle = unsafe {
-                    FindFirstFileExW(
-                        pattern.as_ptr(),
-                        FIND_EX_INFO_BASIC,
-                        &mut find_data,
-                        FIND_EX_SEARCH_NAME_MATCH,
-                        std::ptr::null_mut(),
-                        FIND_FIRST_EX_LARGE_FETCH,
-                    )
-                };
-
-                if find_handle == INVALID_HANDLE_VALUE {
-                    let err = unsafe { GetLastError() };
-                    if err != ERROR_FILE_NOT_FOUND && err != ERROR_NO_MORE_FILES {
-                        local_skipped += 1;
-                        if local_err == 0 {
-                            local_err = err;
+            if !is_dot_or_dotdot(name) {
+                let attrs = entry.FileAttributes;
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        match unsafe { unlink_reparse_dir_relative(dir_handle, name) } {
+                            Ok(()) => local_dirs += 1,
+                            Err(err) => {
+                                local_skipped += 1;
+                                if local_err == 0 {
+                                    local_err = err;
+                                }
+                            }
                         }
+                    } else {
+                        subdirs.push(name.to_vec());
                     }
-                    queue.complete_one();
-                    continue;
+                } else {
+                    let size = if entry.EndOfFile > 0 {
+                        entry.EndOfFile as u64
+                    } else {
+                        0
+                    };
+                    if size >= LARGE_FILE_SORT_THRESHOLD {
+                        has_large_file = true;
+                    }
+                    files.push((name.to_vec(), size));
                 }
+            }
 
-                local_subdirs.clear();
-                let depth = dir_path.iter().filter(|&&c| c == b'\\' as u16).count() as u32 + 1;
+            if entry.NextEntryOffset == 0 {
+                break;
+            }
+            offset += entry.NextEntryOffset as usize;
+        }
+    }
 
+    let canceled = is_canceled();
+    if !canceled {
+        if has_large_file && files.len() > 16 {
+            files.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        }
+
+        let mut to_push: Vec<WorkItem> = Vec::new();
+        if !subdirs.is_empty() {
+            dir.remaining_children.fetch_add(subdirs.len(), Ordering::AcqRel);
+            for name in subdirs {
+                to_push.push(WorkItem::SubDir {
+                    parent: Arc::clone(dir),
+                    name,
+                });
+            }
+        }
+
+        let mut inline_files: Vec<(Vec<u16>, u64)> = Vec::new();
+        if !files.is_empty() {
+            if files.len() <= FILE_SHARD_THRESHOLD {
+                inline_files = files;
+            } else {
+                let mut chunks: Vec<Vec<(Vec<u16>, u64)>> = Vec::new();
+                let mut iter = files.into_iter();
                 loop {
-                    if is_canceled() {
+                    let chunk: Vec<_> = iter.by_ref().take(FILE_SHARD_CHUNK_SIZE).collect();
+                    if chunk.is_empty() {
                         break;
                     }
-
-                    let name = wide_name_slice(&find_data.cFileName);
-                    if !is_dot_or_dotdot(name) {
-                        let attrs = find_data.dwFileAttributes;
-                        join_wide_into(&dir_path, name, &mut child_buf);
-
-                        if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                                // Unlink directory junction/symlink safely without recursing!
-                                match remove_dir_or_reparse_fast(&child_buf, attrs) {
-                                    Ok(()) => local_dirs += 1,
-                                    Err(err) => {
-                                        local_skipped += 1;
-                                        if local_err == 0 {
-                                            local_err = err;
-                                        }
-                                    }
-                                }
-                            } else {
-                                let subdir_no_nul = child_buf[..child_buf.len() - 1].to_vec();
-                                local_record.push((depth, subdir_no_nul.clone(), attrs));
-                                local_subdirs.push(subdir_no_nul);
-                            }
-                        } else {
-                            let size = ((find_data.nFileSizeHigh as u64) << 32)
-                                | (find_data.nFileSizeLow as u64);
-                            match delete_file_fast(&child_buf, attrs) {
-                                Ok(()) => {
-                                    local_files += 1;
-                                    local_bytes += size;
-                                }
-                                Err(err) => {
-                                    local_skipped += 1;
-                                    if local_err == 0 {
-                                        local_err = err;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if unsafe { FindNextFileW(find_handle, &mut find_data) } == 0 {
-                        break;
-                    }
+                    chunks.push(chunk);
                 }
-
-                unsafe { FindClose(find_handle) };
-
-                if !local_subdirs.is_empty() && !is_canceled() {
-                    queue.push_batch(std::mem::take(&mut local_subdirs));
-                }
-
-                if local_record.len() >= 128 {
-                    let mut guard = discovered_dirs.lock().unwrap();
-                    guard.append(&mut local_record);
-                }
-
-                queue.complete_one();
-            }
-
-            if !local_record.is_empty() {
-                let mut guard = discovered_dirs.lock().unwrap();
-                guard.append(&mut local_record);
-            }
-
-            files_deleted.fetch_add(local_files, Ordering::Relaxed);
-            dirs_deleted.fetch_add(local_dirs, Ordering::Relaxed);
-            bytes_freed.fetch_add(local_bytes, Ordering::Relaxed);
-            skipped.fetch_add(local_skipped, Ordering::Relaxed);
-            if local_err != 0 {
-                let _ = last_error.compare_exchange(
-                    0,
-                    local_err as u64,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-            }
-        }));
-    }
-
-    for h in handles {
-        let _ = h.join();
-    }
-
-    let canceled = cancel_flag.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
-
-    // Phase 2: remove empty subdirectories bottom-up (deepest first).
-    // Grouping by depth allows parallel RemoveDirectoryW within each depth level!
-    let mut dirs = discovered_dirs.lock().unwrap();
-    if !canceled && !dirs.is_empty() {
-        dirs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        let mut start = 0;
-        while start < dirs.len() {
-            let depth = dirs[start].0;
-            let mut end = start + 1;
-            while end < dirs.len() && dirs[end].0 == depth {
-                end += 1;
-            }
-            let level = &dirs[start..end];
-            if level.len() >= 64 && workers > 1 {
-                let chunk_size = (level.len() + workers - 1) / workers;
-                thread::scope(|s| {
-                    for chunk in level.chunks(chunk_size) {
-                        let dirs_deleted = &dirs_deleted;
-                        let skipped = &skipped;
-                        let last_error = &last_error;
-                        s.spawn(move || {
-                            let mut buf = Vec::with_capacity(512);
-                            let mut ld = 0u64;
-                            let mut ls = 0u64;
-                            let mut le = 0u32;
-                            for (_, p, attrs) in chunk {
-                                buf.clear();
-                                buf.extend_from_slice(p);
-                                buf.push(0);
-                                match remove_dir_or_reparse_fast(&buf, *attrs) {
-                                    Ok(()) => ld += 1,
-                                    Err(err) => {
-                                        ls += 1;
-                                        if le == 0 {
-                                            le = err;
-                                        }
-                                    }
-                                }
-                            }
-                            dirs_deleted.fetch_add(ld, Ordering::Relaxed);
-                            skipped.fetch_add(ls, Ordering::Relaxed);
-                            if le != 0 {
-                                let _ = last_error.compare_exchange(
-                                    0,
-                                    le as u64,
-                                    Ordering::Relaxed,
-                                    Ordering::Relaxed,
-                                );
-                            }
+                inline_files = chunks.remove(0);
+                if !chunks.is_empty() {
+                    dir.remaining_children.fetch_add(chunks.len(), Ordering::AcqRel);
+                    for chunk in chunks {
+                        to_push.push(WorkItem::FileShard {
+                            dir: Arc::clone(dir),
+                            files: chunk,
                         });
                     }
-                });
-            } else {
-                let mut buf = Vec::with_capacity(512);
-                for (_, p, attrs) in level {
-                    buf.clear();
-                    buf.extend_from_slice(p);
-                    buf.push(0);
-                    match remove_dir_or_reparse_fast(&buf, *attrs) {
-                        Ok(()) => {
-                            dirs_deleted.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(err) => {
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                            let _ = last_error.compare_exchange(
-                                0,
-                                err as u64,
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            );
-                        }
+                }
+            }
+        }
+
+        if !to_push.is_empty() {
+            queue.push_batch(to_push);
+        }
+
+        for (name, size) in inline_files {
+            if is_canceled() {
+                break;
+            }
+            match unsafe { delete_file_relative(dir_handle, &name) } {
+                Ok(()) => {
+                    local_files += 1;
+                    local_bytes += size;
+                }
+                Err(err) => {
+                    local_skipped += 1;
+                    if local_err == 0 {
+                        local_err = err;
                     }
                 }
             }
-            start = end;
-        }
-    }
-    drop(dirs);
-
-    // Phase 3: remove root directory itself unless keep_root is set.
-    if !keep_root && !canceled {
-        match remove_dir_or_reparse_fast(&root_nul, root_attrs) {
-            Ok(()) => {
-                dirs_deleted.fetch_add(1, Ordering::Relaxed);
-                result.root_removed = 1;
-            }
-            Err(err) => {
-                skipped.fetch_add(1, Ordering::Relaxed);
-                let _ = last_error.compare_exchange(
-                    0,
-                    err as u64,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-                result.root_removed = 0;
-            }
         }
     }
 
-    result.files_deleted = files_deleted.load(Ordering::Relaxed);
-    result.dirs_deleted = dirs_deleted.load(Ordering::Relaxed);
-    result.bytes_freed = bytes_freed.load(Ordering::Relaxed);
-    result.skipped = skipped.load(Ordering::Relaxed);
-    result.last_error = last_error.load(Ordering::Relaxed) as u32;
-    result
+    if local_files > 0 {
+        dir.root.files_deleted.fetch_add(local_files, Ordering::Relaxed);
+    }
+    if local_dirs > 0 {
+        dir.root.dirs_deleted.fetch_add(local_dirs, Ordering::Relaxed);
+    }
+    if local_bytes > 0 {
+        dir.root.bytes_freed.fetch_add(local_bytes, Ordering::Relaxed);
+    }
+    if local_skipped > 0 {
+        dir.root.skipped.fetch_add(local_skipped, Ordering::Relaxed);
+    }
+    if local_err != 0 {
+        dir.root.record_error(local_err);
+    }
+
+    dir.complete_child(is_canceled());
+}
+
+fn run_delete_pool(
+    initial_items: VecDeque<WorkItem>,
+    workers: usize,
+    cancel_flag: Option<&AtomicBool>,
+) {
+    if initial_items.is_empty() {
+        return;
+    }
+
+    let queue = Arc::new(WorkQueue::new(initial_items));
+    let local_cancel = Arc::new(AtomicBool::new(false));
+    let ext_cancel_ptr = cancel_flag.map(|c| c as *const AtomicBool as usize).unwrap_or(0);
+
+    thread::scope(|s| {
+        for _ in 0..workers {
+            let queue = Arc::clone(&queue);
+            let cancel = Arc::clone(&local_cancel);
+            s.spawn(move || {
+                let mut query_buf = vec![0u8; DIR_QUERY_BUF_SIZE];
+                let is_canceled = || -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return true;
+                    }
+                    if ext_cancel_ptr != 0 {
+                        let ext = unsafe { &*(ext_cancel_ptr as *const AtomicBool) };
+                        if ext.load(Ordering::Relaxed) {
+                            cancel.store(true, Ordering::Relaxed);
+                            return true;
+                        }
+                    }
+                    false
+                };
+
+                while let Some(item) = queue.pop(&cancel) {
+                    if is_canceled() {
+                        match item {
+                            WorkItem::OpenDir(dir) => dir.complete_child(true),
+                            WorkItem::SubDir { parent, .. } => parent.complete_child(true),
+                            WorkItem::FileShard { dir, .. } => dir.complete_child(true),
+                        }
+                        queue.complete_one();
+                        break;
+                    }
+
+                    match item {
+                        WorkItem::OpenDir(dir) => {
+                            process_dir_node(&dir, &mut query_buf, &queue, &is_canceled);
+                        }
+                        WorkItem::SubDir { parent, name } => {
+                            let parent_handle = parent.raw_handle();
+                            if parent_handle.is_null() {
+                                parent.complete_child(is_canceled());
+                                queue.complete_one();
+                                continue;
+                            }
+
+                            let mut us = UNICODE_STRING {
+                                Length: (name.len() * 2) as USHORT,
+                                MaximumLength: (name.len() * 2) as USHORT,
+                                Buffer: name.as_ptr() as *mut u16,
+                            };
+                            let mut oa = OBJECT_ATTRIBUTES {
+                                Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as ULONG,
+                                RootDirectory: parent_handle,
+                                ObjectName: &mut us,
+                                Attributes: OBJ_CASE_INSENSITIVE,
+                                SecurityDescriptor: std::ptr::null_mut(),
+                                SecurityQualityOfService: std::ptr::null_mut(),
+                            };
+                            let opts = FILE_DIRECTORY_FILE
+                                | FILE_SYNCHRONOUS_IO_NONALERT
+                                | FILE_OPEN_REPARSE_POINT
+                                | FILE_OPEN_FOR_BACKUP_INTENT;
+                            let mut sub_handle: HANDLE = std::ptr::null_mut();
+                            let mut iosb = IO_STATUS_BLOCK {
+                                Status: 0,
+                                Information: 0,
+                            };
+                            let st = unsafe {
+                                NtOpenFile(
+                                    &mut sub_handle,
+                                    FILE_LIST_DIRECTORY | DELETE | SYNCHRONIZE,
+                                    &mut oa,
+                                    &mut iosb,
+                                    FILE_SHARE_ALL,
+                                    opts,
+                                )
+                            };
+                            if st >= 0 {
+                                let sub_node = Arc::new(DirNode {
+                                    handle: AtomicUsize::new(sub_handle as usize),
+                                    remaining_children: AtomicUsize::new(1),
+                                    parent: Some(Arc::clone(&parent)),
+                                    root: Arc::clone(&parent.root),
+                                    delete_on_finish: true,
+                                    is_root_dir: false,
+                                });
+                                process_dir_node(&sub_node, &mut query_buf, &queue, &is_canceled);
+                            } else {
+                                if !is_already_gone_status(st) {
+                                    parent.root.skipped.fetch_add(1, Ordering::Relaxed);
+                                    parent.root.record_error(ntstatus_to_win32(st));
+                                }
+                                parent.complete_child(is_canceled());
+                            }
+                        }
+                        WorkItem::FileShard { dir, files } => {
+                            let dir_handle = dir.raw_handle();
+                            let mut lf = 0u64;
+                            let mut lb = 0u64;
+                            let mut ls = 0u64;
+                            let mut le = 0u32;
+                            if !dir_handle.is_null() {
+                                for (name, size) in files {
+                                    if is_canceled() {
+                                        break;
+                                    }
+                                    match unsafe { delete_file_relative(dir_handle, &name) } {
+                                        Ok(()) => {
+                                            lf += 1;
+                                            lb += size;
+                                        }
+                                        Err(err) => {
+                                            ls += 1;
+                                            if le == 0 {
+                                                le = err;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if lf > 0 {
+                                dir.root.files_deleted.fetch_add(lf, Ordering::Relaxed);
+                            }
+                            if lb > 0 {
+                                dir.root.bytes_freed.fetch_add(lb, Ordering::Relaxed);
+                            }
+                            if ls > 0 {
+                                dir.root.skipped.fetch_add(ls, Ordering::Relaxed);
+                            }
+                            if le != 0 {
+                                dir.root.record_error(le);
+                            }
+                            dir.complete_child(is_canceled());
+                        }
+                    }
+
+                    queue.complete_one();
+                }
+            });
+        }
+    });
+}
+
+/// Deletes a file, directory junction, or entire directory tree using an NT-native multi-threaded
+/// relative-handle engine (`NtQueryDirectoryFile` + `NtOpenFile(RootDirectory)` + `FileDispositionInformationEx`
+/// with POSIX semantics and immediate bottom-up directory disposal).
+pub fn fast_delete(
+    path_utf16: &[u16],
+    keep_root: bool,
+    worker_count: usize,
+    cancel_flag: Option<&AtomicBool>,
+) -> FastDeleteResult {
+    let (_guard, active_ops) = ActiveOpGuard::enter();
+    let root_state = Arc::new(RootState {
+        index: 0,
+        files_deleted: AtomicU64::new(0),
+        dirs_deleted: AtomicU64::new(0),
+        bytes_freed: AtomicU64::new(0),
+        skipped: AtomicU64::new(0),
+        root_removed: AtomicU32::new(0),
+        last_error: AtomicU32::new(0),
+        completed: AtomicBool::new(false),
+        results_ptr: 0,
+        results_len: 0,
+        progress_cb: None,
+        user_data: 0,
+    });
+
+    let Some(root_node) = open_root_dir_node(path_utf16, keep_root, Arc::clone(&root_state)) else {
+        return root_state.snapshot();
+    };
+
+    let workers = pick_worker_count(worker_count, active_ops);
+    let mut initial = VecDeque::with_capacity(1);
+    initial.push_back(WorkItem::OpenDir(root_node));
+    run_delete_pool(initial, workers, cancel_flag);
+
+    root_state.mark_finished();
+    root_state.snapshot()
+}
+
+/// Deletes `count` paths in ONE shared NT-native worker pool (eliminating multi-pool thread explosion
+/// and NTFS lock contention). Roots are processed in caller order (first root first, so passing largest
+/// targets first reclaims maximum disk space immediately) and `progress_cb` fires as each root completes.
+pub fn fast_delete_batch(
+    paths_utf16: &[u16],
+    offsets: &[u32],
+    keep_root: bool,
+    worker_count: usize,
+    cancel_flag: Option<&AtomicBool>,
+    results_out: &mut [FastDeleteResult],
+    progress_cb: Option<BatchDeleteProgressCb>,
+    user_data: *mut c_void,
+) {
+    let count = results_out.len();
+    if count == 0 || offsets.len() < count + 1 {
+        return;
+    }
+
+    let (_guard, active_ops) = ActiveOpGuard::enter();
+    let results_ptr = results_out.as_mut_ptr() as usize;
+    let user_data_addr = user_data as usize;
+
+    let mut root_states: Vec<Arc<RootState>> = Vec::with_capacity(count);
+    let mut open_nodes: Vec<Arc<DirNode>> = Vec::with_capacity(count);
+
+    for i in 0..count {
+        let state = Arc::new(RootState {
+            index: i,
+            files_deleted: AtomicU64::new(0),
+            dirs_deleted: AtomicU64::new(0),
+            bytes_freed: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            root_removed: AtomicU32::new(0),
+            last_error: AtomicU32::new(0),
+            completed: AtomicBool::new(false),
+            results_ptr,
+            results_len: count,
+            progress_cb,
+            user_data: user_data_addr,
+        });
+        root_states.push(Arc::clone(&state));
+
+        if cancel_flag.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            state.mark_finished();
+            continue;
+        }
+
+        let start = offsets[i] as usize;
+        let end = offsets[i + 1] as usize;
+        if start <= end && end <= paths_utf16.len() {
+            let slice = &paths_utf16[start..end];
+            if let Some(node) = open_root_dir_node(slice, keep_root, state) {
+                open_nodes.push(node);
+            }
+        } else {
+            state.mark_finished();
+        }
+    }
+
+    if !open_nodes.is_empty() {
+        let workers = pick_worker_count(worker_count, active_ops);
+        let mut initial = VecDeque::with_capacity(open_nodes.len());
+        for node in open_nodes.into_iter().rev() {
+            initial.push_back(WorkItem::OpenDir(node));
+        }
+        run_delete_pool(initial, workers, cancel_flag);
+    }
+
+    for state in &root_states {
+        state.mark_finished();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn utf16(path: &PathBuf) -> Vec<u16> {
+        path.as_os_str().encode_wide().collect()
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "devtools_fast_delete_test_{}_{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fast_delete_removes_nested_readonly_and_sharded_flat_dir() {
+        let root = temp_dir("nested_sharded");
+        let sub = root.join("a").join("b").join("c");
+        fs::create_dir_all(&sub).unwrap();
+        let ro = sub.join("readonly.txt");
+        fs::write(&ro, b"readonly payload").unwrap();
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+
+        let flat = root.join("flat_many");
+        fs::create_dir_all(&flat).unwrap();
+        for i in 0..200 {
+            fs::write(flat.join(format!("f_{i:03}.dat")), vec![0x55u8; 512]).unwrap();
+        }
+
+        let res = fast_delete(&utf16(&root), false, 0, None);
+        assert_eq!(res.root_removed, 1);
+        assert_eq!(res.files_deleted, 201);
+        assert_eq!(res.skipped, 0);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn fast_delete_keep_root_preserves_folder_and_empties_contents() {
+        let root = temp_dir("keep_root");
+        let sub = root.join("child");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("a.txt"), b"hello").unwrap();
+        fs::write(root.join("b.txt"), b"world").unwrap();
+
+        let res = fast_delete(&utf16(&root), true, 0, None);
+        assert_eq!(res.root_removed, 0);
+        assert_eq!(res.files_deleted, 2);
+        assert_eq!(res.skipped, 0);
+        assert!(root.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fast_delete_unlinks_junction_without_deleting_target() {
+        let root = temp_dir("junction_root");
+        let target = temp_dir("junction_target");
+        let sentinel = target.join("keep_me.txt");
+        fs::write(&sentinel, b"must survive").unwrap();
+
+        let link = root.join("linked_dir");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(link.join("keep_me.txt").exists());
+
+        let res = fast_delete(&utf16(&root), false, 0, None);
+        assert_eq!(res.root_removed, 1);
+        assert!(!root.exists());
+        assert!(sentinel.exists(), "Junction target contents must NEVER be deleted");
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn fast_delete_batch_removes_multiple_roots_and_fires_callback_once_each() {
+        let base = temp_dir("batch_multi");
+        let mut paths = Vec::new();
+        for i in 0..4 {
+            let p = base.join(format!("tree_{i}"));
+            fs::create_dir_all(p.join("sub")).unwrap();
+            for j in 0..10 {
+                fs::write(p.join("sub").join(format!("file_{j}.txt")), b"12345").unwrap();
+            }
+            paths.push(p);
+        }
+
+        let mut flat: Vec<u16> = Vec::new();
+        let mut offsets: Vec<u32> = Vec::with_capacity(paths.len() + 1);
+        offsets.push(0);
+        for p in &paths {
+            flat.extend_from_slice(&utf16(p));
+            offsets.push(flat.len() as u32);
+        }
+
+        let callback_hits = AtomicUsize::new(0);
+        unsafe extern "C" fn on_done(_idx: u32, _res: *const FastDeleteResult, ud: *mut c_void) {
+            let counter = &*(ud as *const AtomicUsize);
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut results = vec![FastDeleteResult::default(); paths.len()];
+        fast_delete_batch(
+            &flat,
+            &offsets,
+            false,
+            0,
+            None,
+            &mut results,
+            Some(on_done),
+            &callback_hits as *const AtomicUsize as *mut c_void,
+        );
+
+        assert_eq!(callback_hits.load(Ordering::Relaxed), paths.len());
+        for (i, p) in paths.iter().enumerate() {
+            assert_eq!(results[i].root_removed, 1);
+            assert_eq!(results[i].files_deleted, 10);
+            assert_eq!(results[i].bytes_freed, 50);
+            assert!(!p.exists());
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
 }

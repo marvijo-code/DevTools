@@ -6,13 +6,13 @@ mod win32;
 use std::ffi::c_void;
 use std::sync::atomic::AtomicBool;
 
-pub use fast_delete::FastDeleteResult;
+pub use fast_delete::{BatchDeleteProgressCb, FastDeleteResult};
 pub use fast_walk::{FastMeasureResult, NativeWalkTree};
 pub use fast_worktree::{
     BatchMeasureProgressCb, FastBatchMeasureItem, FastWorktreeScanResult, NativeByteBuffer, WorktreeScanProgressCb,
 };
 
-const API_VERSION: u32 = 2;
+const API_VERSION: u32 = 3;
 
 #[no_mangle]
 pub extern "C" fn dt_api_version() -> u32 {
@@ -42,6 +42,43 @@ pub unsafe extern "C" fn dt_fast_delete_path(
         Some(&*(cancel_ptr as *const AtomicBool))
     };
     fast_delete::fast_delete(slice, keep_root != 0, worker_count as usize, cancel)
+}
+
+/// Deletes `count` paths in ONE shared NT-native worker pool and invokes `progress_cb` as each root finishes.
+#[no_mangle]
+pub unsafe extern "C" fn dt_fast_delete_paths_batch(
+    paths_utf16: *const u16,
+    total_u16_len: u32,
+    path_offsets: *const u32,
+    count: u32,
+    keep_root: u32,
+    worker_count: u32,
+    cancel_ptr: *const u8,
+    results_out: *mut FastDeleteResult,
+    progress_cb: Option<BatchDeleteProgressCb>,
+    user_data: *mut c_void,
+) {
+    if paths_utf16.is_null() || path_offsets.is_null() || results_out.is_null() || count == 0 {
+        return;
+    }
+    let paths_slice = std::slice::from_raw_parts(paths_utf16, total_u16_len as usize);
+    let offsets_slice = std::slice::from_raw_parts(path_offsets, (count as usize) + 1);
+    let results_slice = std::slice::from_raw_parts_mut(results_out, count as usize);
+    let cancel = if cancel_ptr.is_null() {
+        None
+    } else {
+        Some(&*(cancel_ptr as *const AtomicBool))
+    };
+    fast_delete::fast_delete_batch(
+        paths_slice,
+        offsets_slice,
+        keep_root != 0,
+        worker_count as usize,
+        cancel,
+        results_slice,
+        progress_cb,
+        user_data,
+    );
 }
 
 /// Fast multi-threaded directory tree walker returning a CSR-ready folder tree with per-folder hashes.

@@ -15,7 +15,9 @@ public sealed class WorktreeBulkPolicyTests
         int dirtyCount = 0,
         bool isAppManaged = false,
         bool isAnalyzing = false,
-        long sizeBytes = 1024 * 1024) =>
+        long sizeBytes = 1024 * 1024,
+        bool isStatusKnown = true,
+        bool isSizeKnown = true) =>
         new(
             $@"C:\dev\repo-{name}",
             @"C:\dev\repo",
@@ -29,7 +31,9 @@ public sealed class WorktreeBulkPolicyTests
             dirtyCount,
             isAppManaged,
             isAnalyzing,
-            sizeBytes);
+            sizeBytes,
+            isStatusKnown,
+            isSizeKnown);
 
     [Fact]
     public void Plan_DisallowsUnmergedAndDirtyWithoutExplicitApproval()
@@ -96,5 +100,24 @@ public sealed class WorktreeBulkPolicyTests
         // Detached checkouts have no branch to delete.
         var detachedEval = WorktreeBulkPolicy.EvaluateBranchDeletion(detached, deleteBranchesRequested: true, allowUnmergedBranchDelete: true);
         Assert.False(detachedEval.Allowed);
+    }
+
+    [Fact]
+    public void Classify_UnknownGitStatusOnExistingWorktree_RequiresApproval()
+    {
+        var unknownExisting = Candidate("unknown-status", WorktreeState.Merged, isStatusKnown: false, sizeBytes: 4096);
+        var unknownMissing = Candidate("unknown-missing", WorktreeState.Missing, isMissing: true, isStatusKnown: false, sizeBytes: 0);
+        var unmeasuredSafe = Candidate("measuring", WorktreeState.Merged, sizeBytes: 0, isSizeKnown: false);
+
+        var (existingCat, existingReason) = WorktreeBulkPolicy.Classify(unknownExisting);
+        Assert.Equal(WorktreeSafetyCategory.ApprovalRequired, existingCat);
+        Assert.Contains("status", existingReason, StringComparison.OrdinalIgnoreCase);
+
+        var (missingCat, _) = WorktreeBulkPolicy.Classify(unknownMissing);
+        Assert.Equal(WorktreeSafetyCategory.Safe, missingCat);
+
+        var plan = WorktreeBulkPolicy.Plan([unmeasuredSafe]);
+        var summary = plan.BuildConfirmationSummary(includeApprovalRequired: false);
+        Assert.DoesNotContain("(0 B)", summary);
     }
 }

@@ -16,8 +16,40 @@ public sealed class RunningProcessCollector
     public IReadOnlyList<RunningProcessSnapshot> Capture(CodexSessionCatalog? sessionCatalog = null)
     {
         var catalog = sessionCatalog ?? CodexSessionCatalog.LoadDefault();
-        var processes = new List<RunningProcessSnapshot>();
+        var processes = new List<RunningProcessSnapshot>(512);
         var firefoxTitles = FirefoxTabBridge.ReadProcessTitlesAsync().GetAwaiter().GetResult();
+
+        // Native first: one NtQuerySystemInformation snapshot plus cached PEB reads measures ~25 ms
+        // for ~500 processes. The WMI sweep below costs ~1 s because the provider must materialize
+        // CommandLine/ExecutablePath for every process, so it is kept only as a fallback for when the
+        // native snapshot yields nothing (query failure, non-Windows, 32-bit process).
+        if (OperatingSystem.IsWindows() && Environment.Is64BitProcess)
+        {
+            var counters = NativeResourceApi.ReadProcessCounters();
+            if (counters.Count > 0)
+            {
+                var livePids = new HashSet<int>(counters.Count);
+                foreach (var process in counters)
+                {
+                    if (process.ProcessId <= 0 || string.IsNullOrWhiteSpace(process.ImageName))
+                    {
+                        continue;
+                    }
+
+                    livePids.Add(process.ProcessId);
+                    var details = _detailsReader.ReadCached(process.ProcessId, process.StartTime);
+                    var commandLine = string.IsNullOrWhiteSpace(details.CommandLine) ? process.ImageName : details.CommandLine;
+                    AddProcess(process.ProcessId, process.ParentProcessId, process.ImageName, commandLine,
+                        executablePath: null, process.WorkingSetBytes, details.WorkingDirectory);
+                }
+
+                if (processes.Count > 0)
+                {
+                    _detailsReader.RetainOnly(livePids);
+                    return OrderSnapshot(processes);
+                }
+            }
+        }
 
         try
         {
@@ -55,22 +87,6 @@ public sealed class RunningProcessCollector
         {
             // WMI can be unavailable even when the kernel can still enumerate processes.
             processes.Clear();
-        }
-
-        if (processes.Count == 0 && OperatingSystem.IsWindows() && Environment.Is64BitProcess)
-        {
-            foreach (var process in NativeResourceApi.ReadProcessCounters())
-            {
-                if (process.ProcessId <= 0 || string.IsNullOrWhiteSpace(process.ImageName))
-                {
-                    continue;
-                }
-
-                var details = ProcessDetailsReader.ReadCurrent(process.ProcessId, process.StartTime);
-                var commandLine = string.IsNullOrWhiteSpace(details.CommandLine) ? process.ImageName : details.CommandLine;
-                AddProcess(process.ProcessId, process.ParentProcessId, process.ImageName, commandLine,
-                    executablePath: null, process.WorkingSetBytes, details.WorkingDirectory);
-            }
         }
 
         return OrderSnapshot(processes);

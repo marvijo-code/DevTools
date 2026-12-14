@@ -31,7 +31,9 @@ public sealed class ProcessDetailsReader
     private const int ParametersCurrentDirectoryOffset = 0x38;
     private const int ParametersCommandLineOffset = 0x70;
 
-    private readonly Dictionary<int, ProcessDetails> _cache = new(256);
+    // CreationFileTime is -1 when the entry came from Read(int), which has no start time to validate
+    // against. ReadCached entries carry the process start time so a reused PID never serves stale data.
+    private readonly Dictionary<int, (long CreationFileTime, ProcessDetails Details)> _cache = new(256);
 
     [DllImport("ntdll.dll")]
     private static extern int NtQueryInformationProcess(
@@ -97,11 +99,34 @@ public sealed class ProcessDetailsReader
 
         if (_cache.TryGetValue(processId, out var cached))
         {
-            return cached;
+            return cached.Details;
         }
 
         var details = ReadUncached(processId);
-        _cache[processId] = details;
+        _cache[processId] = (-1, details);
+        return details;
+    }
+
+    /// <summary>
+    /// Cached read validated against the kernel snapshot's start time. The creation-time check inside
+    /// <see cref="ReadUncached"/> runs only on a cache miss, so repeated captures of a live process cost
+    /// one dictionary lookup instead of an open-handle + PEB read per process.
+    /// </summary>
+    internal ProcessDetails ReadCached(int processId, DateTimeOffset startTime)
+    {
+        if (processId <= 0 || startTime == DateTimeOffset.MinValue)
+        {
+            return ProcessDetails.Empty;
+        }
+
+        var expectedCreationTime = startTime.ToFileTime();
+        if (_cache.TryGetValue(processId, out var cached) && cached.CreationFileTime == expectedCreationTime)
+        {
+            return cached.Details;
+        }
+
+        var details = ReadUncached(processId, expectedCreationTime);
+        _cache[processId] = (expectedCreationTime, details);
         return details;
     }
 

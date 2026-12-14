@@ -253,6 +253,10 @@ public sealed partial class GitHubApiClient
 
             AppLog.Info($"GetOpenPullRequestsAsync found {response.Items.Count} open PRs in {owner}.");
 
+            // Review fetches are independent per PR; run them with bounded concurrency (same gate
+            // pattern as the branch batches below) instead of one round-trip per PR in sequence.
+            // Results are reassembled in search order, so the final sort sees identical input.
+            var entries = new List<(SearchIssueDto Item, RepositoryDefinition Repository)>();
             foreach (var item in response.Items)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -264,7 +268,28 @@ public sealed partial class GitHubApiClient
                     continue;
                 }
 
-                var review = await GetReviewOutcomeAsync(repository, item.Number, cancellationToken);
+                entries.Add((item, repository));
+            }
+
+            using var reviewGate = new SemaphoreSlim(4, 4);
+            var reviewTasks = entries.Select(async entry =>
+            {
+                await reviewGate.WaitAsync(cancellationToken);
+                try
+                {
+                    return await GetReviewOutcomeAsync(entry.Repository, entry.Item.Number, cancellationToken);
+                }
+                finally
+                {
+                    reviewGate.Release();
+                }
+            });
+            var reviews = await Task.WhenAll(reviewTasks);
+
+            for (var index = 0; index < entries.Count; index++)
+            {
+                var (item, repository) = entries[index];
+                var review = reviews[index];
 
                 results.Add(new OpenPullRequestItem
                 {
@@ -646,27 +671,35 @@ public sealed partial class GitHubApiClient
                 run.ActualBranch = run.UiBranch;
                 run.ActualSha = run.UiSha;
                 run.ActualCommitUrl = run.DisplayedCommitUrl;
+                // The commit description touches only CommitDescriptionRaw, so it can run alongside
+                // the PR chain (whose internal order is a fallback sequence and stays sequential).
+                var commitDescriptionTask = run.IsManualDispatch
+                    ? PopulateCommitDescriptionAsync(run, run.UiSha, cancellationToken)
+                    : null;
                 await PopulatePullRequestAsync(run, run.UiSha, cancellationToken);
                 await PopulatePullRequestFromReferencesAsync(run, run.AssociatedPullRequestNumbers, cancellationToken);
-                if (run.IsManualDispatch)
+                if (commitDescriptionTask is not null)
                 {
-                    await PopulateCommitDescriptionAsync(run, run.UiSha, cancellationToken);
+                    await commitDescriptionTask;
                 }
                 return;
             }
 
-            var runDetails = await SendAsync<WorkflowRunDto>(
+            // Run details and jobs are keyed only by run id and do not depend on each other.
+            var runDetailsTask = SendAsync<WorkflowRunDto>(
                 $"repos/{run.Repository.Owner}/{run.Repository.Name}/actions/runs/{run.Id}",
                 cancellationToken);
+            var jobsTask = SendAsync<JobsResponse>(
+                $"repos/{run.Repository.Owner}/{run.Repository.Name}/actions/runs/{run.Id}/jobs",
+                cancellationToken);
+            await Task.WhenAll(runDetailsTask, jobsTask);
+            var runDetails = runDetailsTask.Result;
+            var jobsResponse = jobsTask.Result;
             var referencedPullRequestNumbers = MergePullRequestNumbers(
                 run.AssociatedPullRequestNumbers,
                 ExtractPullRequestNumbers(runDetails.PullRequests));
             run.CommitAuthorDisplay ??= GetCommitAuthorDisplay(runDetails.HeadCommit);
             run.RunStartedAt ??= runDetails.RunStartedAt;
-
-            var jobsResponse = await SendAsync<JobsResponse>(
-                $"repos/{run.Repository.Owner}/{run.Repository.Name}/actions/runs/{run.Id}/jobs",
-                cancellationToken);
 
             var detectJob = jobsResponse.Jobs.FirstOrDefault(job =>
                 string.Equals(job.Name, "Modified Service Detection", StringComparison.OrdinalIgnoreCase));
@@ -694,9 +727,12 @@ public sealed partial class GitHubApiClient
             run.ActualSha = actualSha;
             run.ActualCommitUrl = BuildCommitUrl(run.Repository, actualSha);
 
+            // The upstream lookup writes only UpstreamRunUrl/Label, so it runs alongside the PR
+            // fallback chain instead of after it (it is usually the slowest single request).
+            var upstreamTask = PopulateUpstreamRunAsync(run, actualBranch, actualSha, cancellationToken);
             await PopulatePullRequestAsync(run, actualSha, cancellationToken);
             await PopulatePullRequestFromReferencesAsync(run, referencedPullRequestNumbers, cancellationToken);
-            await PopulateUpstreamRunAsync(run, actualBranch, actualSha, cancellationToken);
+            await upstreamTask;
             AppLog.Info($"ResolveRunDetailsAsync resolved run {run.Id} to {actualBranch} @ {actualSha}.");
         }
         catch (Exception ex)

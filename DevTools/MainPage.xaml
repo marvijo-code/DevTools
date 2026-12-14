@@ -2199,18 +2199,25 @@
                 </StackPanel>
               </ScrollViewer>
 
-              <ScrollViewer x:Name="WorktreesScroll"
-                            Grid.Column="1"
-                            VerticalScrollBarVisibility="Auto"
-                            HorizontalScrollBarVisibility="Disabled">
-                <StackPanel Spacing="6">
-                  <TextBlock Text="Green rows are merged with no uncommitted files, so removing them loses nothing. Removing a worktree deletes its folder only: the branch and its commits always stay. A row with uncommitted files needs Force Remove, and the confirmation says what would be lost."
-                             TextWrapping="WrapWholeWords"
-                             Opacity="0.62"
-                             FontSize="12" />
+              <Grid Grid.Column="1">
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto" />
+                  <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
 
-                  <ItemsControl ItemsSource="{Binding Worktrees}">
-                    <ItemsControl.ItemTemplate>
+                <TextBlock Text="Green rows are merged with no uncommitted files, so removing them loses nothing. Removing a worktree deletes its folder only: the branch and its commits always stay. A row with uncommitted files needs Force Remove, and the confirmation says what would be lost."
+                           TextWrapping="WrapWholeWords"
+                           Opacity="0.62"
+                           FontSize="12"
+                           Margin="0,0,0,6" />
+
+                <ListView x:Name="WorktreesScroll"
+                          Grid.Row="1"
+                          ItemsSource="{Binding Worktrees}"
+                          SelectionMode="None"
+                          ScrollViewer.VerticalScrollBarVisibility="Auto"
+                          ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                  <ListView.ItemTemplate>
                       <DataTemplate x:DataType="models:WorktreeItem">
                         <Border Padding="12"
                                 Margin="0,0,0,8"
@@ -2314,10 +2321,9 @@
                           </StackPanel>
                         </Border>
                       </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
-                </StackPanel>
-              </ScrollViewer>
+                  </ListView.ItemTemplate>
+                </ListView>
+              </Grid>
             </Grid>
           </Grid>
 

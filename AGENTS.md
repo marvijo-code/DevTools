@@ -6,12 +6,9 @@
 - Only stop to ask the user when the next action is destructive, changes live runtime state without prior approval, writes to production-like infrastructure without approval, or you are blocked by missing access/credentials that cannot be discovered safely.
 - After making changes, always stop and run the relevant tool, command, or verification path for the thing you changed before closing the task.
 
-## Git publishing safety
+## Git publishing policy
 
-- Never commit changes unless the user explicitly tells you to commit, using those words, in the current conversation.
-- Never push commits, create pull requests, open PRs, or publish branches/remotes unless the user explicitly asks for that action in the current conversation.
-- Do not infer permission to commit, push, or create a PR from requests to make code changes, prepare a branch, or get work ready for review.
-- If there is any ambiguity about whether the user wants a commit, push, or PR, stop and ask.
+- Follow global rules (`C:\dev\ai-tools\global\AGENTS.md`) for commit, push, PR, and merge policy (global rules win over any conflicting repo-level block).
 
 ## Path clarity
 

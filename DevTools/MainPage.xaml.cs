@@ -44,6 +44,62 @@ public sealed partial class MainPage : Page
         Unloaded += MainPage_Unloaded;
     }
 
+    /// <summary>
+    /// Development harness: expands real folders through the same path a click uses and logs how long
+    /// the rows take, so folder-expansion speed is measured instead of guessed. Run with --expand-bench.
+    /// </summary>
+    private async Task RunExpandBenchAsync()
+    {
+        await Task.Delay(1500);
+        string[] targets = [@"C:\Windows", @"C:\Users", @"C:\Program Files"];
+
+        foreach (var path in targets)
+        {
+            var entry = ViewModel.DiskUsageSections
+                .SelectMany(section => section.Entries)
+                .FirstOrDefault(candidate => candidate.CanExpand &&
+                                             candidate.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
+            if (entry is null)
+            {
+                AppLog.Info($"expand-bench: {path} is not listed at top level; skipped.");
+                continue;
+            }
+
+            var clock = Stopwatch.StartNew();
+            entry.ToggleExpanded();
+            await ViewModel.EnsureDiskUsageChildrenLoadedAsync(entry, CancellationToken.None);
+            clock.Stop();
+            AppLog.Info(
+                $"expand-bench: {path} -> {entry.Children.Count} children, {entry.FlatChildren.Count} rows " +
+                $"in {clock.ElapsedMilliseconds} ms.");
+
+            await Task.Delay(1500);
+            AppLog.Info(
+                $"expand-bench: {path} still sizing {entry.Children.Count(child => child.IsMeasuring)} of " +
+                $"{entry.Children.Count} children.");
+            entry.ToggleExpanded();
+            await Task.Delay(300);
+        }
+
+        // The folder browser path: list a big folder, then expand three of its rows in place.
+        var browseClock = Stopwatch.StartNew();
+        await ViewModel.BrowseFolderAsync(@"C:\Windows\System32");
+        AppLog.Info($"expand-bench: browser listed {ViewModel.FolderBrowserRows.Count} rows in {browseClock.ElapsedMilliseconds} ms.");
+
+        foreach (var row in ViewModel.FolderBrowserRows.Where(candidate => candidate.CanExpand).Take(3).ToList())
+        {
+            var expandClock = Stopwatch.StartNew();
+            ViewModel.ToggleFolderRow(row.Path);
+            AppLog.Info(
+                $"expand-bench: browser expand '{row.Path}' -> {ViewModel.FolderBrowserRows.Count} rows " +
+                $"in {expandClock.ElapsedMilliseconds} ms.");
+            await Task.Delay(1200);
+        }
+
+        AppLog.Info("expand-bench finished.");
+        FolderBrowserCard?.StartBringIntoView();
+    }
+
     private void MainPage_Loaded(object sender, RoutedEventArgs e)
     {
         AppLog.Info("MainPage loaded.");
@@ -134,6 +190,12 @@ public sealed partial class MainPage : Page
             }
 
             AppLog.Info("InitializePageAsync completed.");
+
+            if (Environment.GetCommandLineArgs().Any(argument =>
+                    argument.Equals("--expand-bench", StringComparison.OrdinalIgnoreCase)))
+            {
+                _ = RunExpandBenchAsync();
+            }
         }
         catch (Exception ex)
         {

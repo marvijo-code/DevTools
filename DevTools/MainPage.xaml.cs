@@ -464,9 +464,17 @@ public sealed partial class MainPage : Page
     private async void NavigateToWorktrees_Click(object sender, RoutedEventArgs e)
     {
         ViewModel.ShowWorktrees();
-        WorktreesScroll.ChangeView(null, 0, null, true);
+        ScrollWorktreesToTop();
         WorktreesScroll.Focus(FocusState.Programmatic);
         await ViewModel.EnsureWorktreesLoadedAsync(CancellationToken.None);
+    }
+
+    private void ScrollWorktreesToTop()
+    {
+        if (ViewModel.Worktrees.FirstOrDefault() is { } first)
+        {
+            WorktreesScroll.ScrollIntoView(first);
+        }
     }
 
     private async void NavigateToProjects_Click(object sender, RoutedEventArgs e)
@@ -611,7 +619,7 @@ public sealed partial class MainPage : Page
 
                 ViewModel.WorktreeFilter = "Safe to remove";
                 ViewModel.ShowWorktrees();
-                WorktreesScroll.ChangeView(null, 0, null, true);
+                ScrollWorktreesToTop();
                 await ViewModel.EnsureWorktreesLoadedAsync(CancellationToken.None);
                 return;
 
@@ -658,7 +666,7 @@ public sealed partial class MainPage : Page
         if (sender is FrameworkElement { Tag: WorktreeRepositoryFilter repository })
         {
             ViewModel.SelectWorktreeRepository(repository);
-            WorktreesScroll.ChangeView(null, 0, null, true);
+            ScrollWorktreesToTop();
         }
     }
 

@@ -109,8 +109,9 @@ public sealed partial class MainViewModel : ObservableObject
     private bool _isBulkCleanupRunning;
     private string _bulkCleanupStatusText = "Not run yet.";
     private string? _bulkCleanupUnavailableReason = "Checking cleanup requirements...";
-    private string _bulkCleanupHeadline = "One button cleanup: package caches, stale build output, the intermediates of already-published video episodes, and crashed-git debris with expired agent checkpoints.";
+    private string _bulkCleanupHeadline = "Run a configured PowerShell cleanup script with a dry-run preview before deleting anything.";
     private string _bulkCleanupReportText = string.Empty;
+    private bool _hasManualBiggestFilesScan;
     private bool _isLoadingSettings;
     private string _statusFilter = "All";
     private string? _encryptedPersonalAccessToken;
@@ -209,6 +210,8 @@ public sealed partial class MainViewModel : ObservableObject
 
     public bool IsBiggestFilesScanning => _isBiggestFilesScanning;
 
+    public bool IsBiggestFilesActive => _isBiggestFilesScanning || (_isDiskUsageRefreshing && !_hasManualBiggestFilesScan);
+
     public bool HasBiggestFilesSnapshot => _hasBiggestFilesSnapshot;
 
     public bool ShowElevationHint => !ElevationService.IsProcessElevated();
@@ -254,12 +257,12 @@ public sealed partial class MainViewModel : ObservableObject
 
     public bool HasBulkCleanupReport => !string.IsNullOrWhiteSpace(_bulkCleanupReportText);
 
-    /// <summary>True when pwsh 7 and the cleanup script are both on this machine.</summary>
+    /// <summary>True when pwsh 7 and a configured cleanup script are both available on this machine.</summary>
     public bool IsBulkCleanupAvailable => _bulkCleanupUnavailableReason is null;
 
     public string BulkCleanupAvailabilityText =>
         _bulkCleanupUnavailableReason ??
-        $"Runs {DiskCleanupService.DefaultScriptPath} with the Caches, BuildArtifacts and PublishedVideos lanes.";
+        $"Runs {_diskCleanupService.Value.ScriptPath} with dry-run preview.";
 
     public string BulkCleanupButtonText => IsBulkCleanupRunning ? "Cleaning up..." : "Bulk Cleanup PC";
 
@@ -601,6 +604,14 @@ public sealed partial class MainViewModel : ObservableObject
             SetDiskUsageStatus("Starting disk usage refresh...");
             SetDiskUsageActivityText(DiskUsageAnimationFrames[0]);
             StatusMessage = "Refreshing disk usage snapshot...";
+            if (!_isBiggestFilesScanning)
+            {
+                _hasManualBiggestFilesScan = false;
+                _biggestFilesHeadline = "Streaming largest files as storage scans...";
+                RaisePropertyChanged(nameof(BiggestFilesHeadline));
+                RaisePropertyChanged(nameof(IsBiggestFilesActive));
+                SetBiggestFilesStatus("Scanning local volumes for largest files...");
+            }
 
             var progress = new Progress<DiskUsageProgress>(update =>
             {
@@ -634,6 +645,12 @@ public sealed partial class MainViewModel : ObservableObject
                 if (update.CompletedRoot is { } completedRoot)
                 {
                     _folderBrowserLiveWalks.Remove(completedRoot);
+                    RefreshStorageDriveSummaries();
+                }
+
+                if (update.BiggestFilesSoFar is { Count: > 0 } liveBiggest)
+                {
+                    ApplyStorageBiggestFiles(liveBiggest, isCompleted: update.IsCompleted);
                 }
 
                 ApplyFolderScanProgress(update.CompletedFolders, update.LiveWalk, update.LiveSubfolders);
@@ -650,6 +667,8 @@ public sealed partial class MainViewModel : ObservableObject
             SetDiskUsageStatus($"Last disk refresh: {snapshot.CapturedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}");
             SetDiskUsageActivityText("Snapshot ready");
             RefreshFolderBrowserDrives(snapshot.BrowseRoots, scanCompleted: true);
+            RefreshStorageDriveSummaries();
+            ApplyStorageBiggestFiles(snapshot.BiggestFiles, isCompleted: true);
             if (!string.IsNullOrWhiteSpace(_folderBrowserPath))
             {
                 SelectStoragePathContext(_folderBrowserPath, "Folder");
@@ -972,6 +991,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         try
         {
+            _hasManualBiggestFilesScan = true;
             SetBiggestFilesScanning(true);
             _hasBiggestFilesSnapshot = false;
             RaisePropertyChanged(nameof(HasBiggestFilesSnapshot));
@@ -1475,6 +1495,38 @@ public sealed partial class MainViewModel : ObservableObject
         SaveSettings();
     }
 
+    private void ApplyStorageBiggestFiles(IReadOnlyList<FileSizeHit> hits, bool isCompleted)
+    {
+        if (_isBiggestFilesScanning || _hasManualBiggestFilesScan)
+        {
+            return;
+        }
+
+        var limited = hits.Count > BiggestFilesTopCount
+            ? hits.Take(BiggestFilesTopCount).ToArray()
+            : hits;
+
+        if (limited.Count > 0)
+        {
+            SetBiggestFilesResults(limited);
+            _hasBiggestFilesSnapshot = true;
+            RaisePropertyChanged(nameof(HasBiggestFilesSnapshot));
+            _biggestFilesHeadline = isCompleted
+                ? $"Top {limited.Count} largest files across local drives"
+                : $"Biggest files discovered so far ({limited.Count} shown)...";
+            RaisePropertyChanged(nameof(BiggestFilesHeadline));
+            SetBiggestFilesStatus(isCompleted
+                ? $"Updated from Storage scan ({limited.Count} largest files)."
+                : $"Live from Storage scan: {limited.Count} largest file(s) so far.");
+        }
+        else if (isCompleted && _allBiggestFiles.Count == 0)
+        {
+            _biggestFilesHeadline = "Scan a drive or folder to find the largest files.";
+            RaisePropertyChanged(nameof(BiggestFilesHeadline));
+            SetBiggestFilesStatus("No files reported yet. Click Scan to run a targeted scan.");
+        }
+    }
+
     private void SetBiggestFilesResults(IReadOnlyList<FileSizeHit> hits)
     {
         _allBiggestFiles.Clear();
@@ -1522,7 +1574,11 @@ public sealed partial class MainViewModel : ObservableObject
 
         for (var i = 0; i < desired.Count; i++)
         {
-            if (!ReferenceEquals(desired[i], _biggestFiles[i]))
+            var left = desired[i];
+            var right = _biggestFiles[i];
+            if (!string.Equals(left.Path, right.Path, StringComparison.OrdinalIgnoreCase) ||
+                left.SizeBytes != right.SizeBytes ||
+                !string.Equals(left.Note, right.Note, StringComparison.Ordinal))
             {
                 return false;
             }
@@ -1535,6 +1591,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (SetProperty(ref _isBiggestFilesScanning, isScanning, nameof(IsBiggestFilesScanning)))
         {
+            RaisePropertyChanged(nameof(IsBiggestFilesActive));
             RaisePropertyChanged(nameof(ShowElevationHint));
         }
     }
@@ -1578,6 +1635,7 @@ public sealed partial class MainViewModel : ObservableObject
             RaisePropertyChanged(nameof(IsResourcesVisible));
             RaisePropertyChanged(nameof(IsOpenWorkVisible));
             RaisePropertyChanged(nameof(IsWorktreesVisible));
+            RaisePropertyChanged(nameof(IsProjectsVisible));
             RaisePropertyChanged(nameof(ContextPaneTitle));
             RaisePropertyChanged(nameof(ContextPaneSubtitle));
             RaisePropertyChanged(nameof(NeedsLiveDisplayUpdates));
@@ -1680,6 +1738,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             RaisePropertyChanged(nameof(DiskUsageStatusText));
             RaisePropertyChanged(nameof(NeedsLiveDisplayUpdates));
+            RaisePropertyChanged(nameof(IsBiggestFilesActive));
         }
     }
 

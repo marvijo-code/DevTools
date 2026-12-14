@@ -3,7 +3,9 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using DevTools.Infrastructure;
+using DevTools.Services.BiggestFiles;
 
 namespace DevTools.Services.FolderSizes;
 
@@ -69,7 +71,8 @@ public static class FolderIndexCache
     public static bool TryLoad(
         string drive,
         [NotNullWhen(true)] out FolderTree? tree,
-        out FolderIndexMetadata? metadata)
+        out FolderIndexMetadata? metadata,
+        TimeSpan? maxAgeOverride = null)
     {
         tree = null;
         metadata = null;
@@ -111,11 +114,12 @@ public static class FolderIndexCache
                 return false;
             }
 
+            var effectiveMaxAge = maxAgeOverride ?? MaxAge;
             var now = DateTime.UtcNow;
             var written = File.GetLastWriteTimeUtc(path);
-            if (now - written > MaxAge)
+            if (now - written > effectiveMaxAge)
             {
-                AppLog.Info($"Folder index cache {path} is older than {MaxAge.TotalHours:F0}h; rescanning.");
+                AppLog.Info($"Folder index cache {path} is older than {effectiveMaxAge.TotalHours:F0}h; rescanning.");
                 return false;
             }
 
@@ -125,7 +129,7 @@ public static class FolderIndexCache
                 return false;
             }
 
-            var loaded = ReadTree(path, root, serial, now, out metadata);
+            var loaded = ReadTree(path, root, serial, now, effectiveMaxAge, out metadata);
             if (loaded is null)
             {
                 return false;
@@ -147,7 +151,12 @@ public static class FolderIndexCache
         }
     }
 
-    public static bool Save(string drive, FolderTree tree, UsnJournalCursor? usnCursor = null, ulong treeHash = 0)
+    public static bool Save(
+        string drive,
+        FolderTree tree,
+        UsnJournalCursor? usnCursor = null,
+        ulong treeHash = 0,
+        IReadOnlyList<FileSizeHit>? biggestFiles = null)
     {
         if (!OperatingSystem.IsWindows() || tree is null || tree.FolderCount == 0)
         {
@@ -197,6 +206,11 @@ public static class FolderIndexCache
                 }
 
                 File.Move(temp, path, overwrite: true);
+                if (biggestFiles is { Count: > 0 })
+                {
+                    SaveBiggestFilesCore(GetBiggestFilesCachePath(root, serial), biggestFiles);
+                }
+
                 AppLog.Info($"Folder index cache wrote {path} ({tree.FolderCount:N0} folders, {new FileInfo(path).Length / 1024d / 1024d:F1} MB, hash={computedHash:X16}).");
                 return true;
             }
@@ -209,9 +223,74 @@ public static class FolderIndexCache
         }
     }
 
-    public static void SaveInBackground(string drive, FolderTree tree, UsnJournalCursor? usnCursor = null, ulong treeHash = 0)
+    public static void SaveInBackground(
+        string drive,
+        FolderTree tree,
+        UsnJournalCursor? usnCursor = null,
+        ulong treeHash = 0,
+        IReadOnlyList<FileSizeHit>? biggestFiles = null)
     {
-        _ = Task.Run(() => Save(drive, tree, usnCursor, treeHash));
+        _ = Task.Run(() => Save(drive, tree, usnCursor, treeHash, biggestFiles));
+    }
+
+    public static bool TryLoadBiggestFiles(string drive, [NotNullWhen(true)] out IReadOnlyList<FileSizeHit>? biggestFiles)
+    {
+        biggestFiles = null;
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!TryResolveVolumeRoot(drive, out var root))
+            {
+                return false;
+            }
+
+            var serial = TryGetVolumeSerial(root);
+            if (serial is null)
+            {
+                return false;
+            }
+
+            var sidecarPath = GetBiggestFilesCachePath(root, serial.Value);
+            if (!File.Exists(sidecarPath))
+            {
+                return false;
+            }
+
+            var json = File.ReadAllText(sidecarPath, Encoding.UTF8);
+            var loaded = JsonSerializer.Deserialize<List<FileSizeHit>>(json);
+            if (loaded is null || loaded.Count == 0)
+            {
+                return false;
+            }
+
+            biggestFiles = loaded;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Info($"Folder index biggest-files sidecar could not be read for '{drive}': {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void SaveBiggestFilesCore(string sidecarPath, IReadOnlyList<FileSizeHit> biggestFiles)
+    {
+        var temp = sidecarPath + ".tmp";
+        try
+        {
+            var json = JsonSerializer.Serialize(biggestFiles);
+            File.WriteAllText(temp, json, Encoding.UTF8);
+            File.Move(temp, sidecarPath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            DeleteQuietly(temp);
+            AppLog.Info($"Folder index biggest-files sidecar could not be written to {sidecarPath}: {ex.Message}");
+        }
     }
 
     internal static string GetCachePath(string drive)
@@ -246,6 +325,9 @@ public static class FolderIndexCache
 
     private static string GetCachePath(string root, uint serial) =>
         Path.Combine(CacheDirectory, $"drive-{char.ToLowerInvariant(root[0])}-{serial:X8}-v{FormatVersion}.bin");
+
+    private static string GetBiggestFilesCachePath(string root, uint serial) =>
+        Path.Combine(CacheDirectory, $"drive-{char.ToLowerInvariant(root[0])}-{serial:X8}-v{FormatVersion}.biggest-files.json");
 
     internal static ulong ComputeTreeHash(FolderTree tree)
     {
@@ -354,6 +436,7 @@ public static class FolderIndexCache
         string root,
         uint expectedSerial,
         DateTime now,
+        TimeSpan effectiveMaxAge,
         out FolderIndexMetadata? metadata)
     {
         metadata = null;
@@ -415,7 +498,7 @@ public static class FolderIndexCache
 
         var engineName = ReadString(reader);
         var sizedAt = new DateTimeOffset(sizedAtTicks, TimeSpan.Zero);
-        if (now - sizedAt.UtcDateTime > MaxAge || sizedAt.UtcDateTime - now > ClockSkewTolerance)
+        if (now - sizedAt.UtcDateTime > effectiveMaxAge || sizedAt.UtcDateTime - now > ClockSkewTolerance)
         {
             return null;
         }

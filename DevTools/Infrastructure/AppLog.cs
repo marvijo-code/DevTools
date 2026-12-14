@@ -53,6 +53,42 @@ public static class AppLog
         Write("ERROR", $"{message}{Environment.NewLine}{exception}");
     }
 
+    public static void Crash(string message, Exception? exception = null)
+    {
+        Error(message, exception);
+        var formatted = FormatLine(new LogEntry(
+            DateTime.UtcNow,
+            "FATAL",
+            exception is null ? message : $"{message}{Environment.NewLine}{exception}"));
+        TryAppendSync(LogDirectory, "crash.log", formatted);
+    }
+
+    private static void TryAppendSync(string directory, string fileName, string text)
+    {
+        try
+        {
+            Directory.CreateDirectory(directory);
+            File.AppendAllText(Path.Combine(directory, fileName), text, Encoding.UTF8);
+        }
+        catch
+        {
+            try
+            {
+                var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrWhiteSpace(localAppData))
+                {
+                    var fallbackDir = Path.Combine(localAppData, "DevTools", "logs");
+                    Directory.CreateDirectory(fallbackDir);
+                    File.AppendAllText(Path.Combine(fallbackDir, fileName), text, Encoding.UTF8);
+                }
+            }
+            catch
+            {
+                // Best-effort crash trace only.
+            }
+        }
+    }
+
     private static void Write(string level, string message)
     {
         var entry = new LogEntry(DateTime.UtcNow, level, message);

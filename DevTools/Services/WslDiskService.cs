@@ -119,17 +119,18 @@ public static class WslDiskService
         var repoRoot = string.IsNullOrWhiteSpace(repositoryRoot) ? RepositoryRootLocator.Resolve() : repositoryRoot;
         var baseDir = string.IsNullOrWhiteSpace(appBaseDirectory) ? AppContext.BaseDirectory : appBaseDirectory;
 
+        var configuredScript = Environment.GetEnvironmentVariable("DEVTOOLS_WSL_COMPACT_SCRIPT");
         var candidates = new[]
         {
+            string.IsNullOrWhiteSpace(configuredScript) ? string.Empty : configuredScript.Trim(),
             Path.Combine(baseDir, "scripts", "compact-wsl-disks.ps1"),
-            Path.Combine(repoRoot, "ai-tools", "scripts", "compact-wsl-disks.ps1"),
             Path.Combine(repoRoot, "scripts", "compact-wsl-disks.ps1"),
             Path.Combine(repoRoot, "scripts", "free-up-docker-space.ps1")
         };
 
         foreach (var candidate in candidates)
         {
-            if (File.Exists(candidate))
+            if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate))
             {
                 return candidate;
             }

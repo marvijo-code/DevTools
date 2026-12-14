@@ -403,6 +403,8 @@ public sealed partial class MainViewModel
         }
 
         RaisePropertyChanged(nameof(ProjectsContextSummaryText));
+        RaisePropertyChanged(nameof(TopCleanableProjectsPreview));
+        RaisePropertyChanged(nameof(HasTopCleanableProjectsPreview));
         RaisePropertyChanged(nameof(SelectedProjectArtifactsDetailText));
     }
 
@@ -415,6 +417,8 @@ public sealed partial class MainViewModel
             : $"{_allProjects.Count} project(s) have {CleanupRules.FormatBytes(buildBytes)} of safe build outputs (bin/obj/target/.next/dist) and {CleanupRules.FormatBytes(depBytes)} of dependencies (node_modules/.venv/packages).";
         RaisePropertyChanged(nameof(ProjectsHeadline));
         RaisePropertyChanged(nameof(ProjectsContextSummaryText));
+        RaisePropertyChanged(nameof(TopCleanableProjectsPreview));
+        RaisePropertyChanged(nameof(HasTopCleanableProjectsPreview));
     }
 
     private void SetProjectsStatus(string status)

@@ -596,6 +596,38 @@ public sealed class DirectoryAllocationTests
         }
     }
 
+    [Fact]
+    public async Task Reader_WithNamedStreamProbingDisabled_CountsDefaultAllocationAndDeduplicatesHardLinksWithoutOpeningStreams()
+    {
+        var root = Directory.CreateTempSubdirectory("devtools-fast-alloc-no-ads-");
+        try
+        {
+            var payload = new byte[8193];
+            new Random(7).NextBytes(payload);
+            var original = Path.Combine(root.FullName, "original.bin");
+            var link = Path.Combine(root.FullName, "link.bin");
+            await File.WriteAllBytesAsync(original, payload);
+            WriteNamedStream(original + ":extra", new byte[16384]);
+            Assert.True(CreateHardLink(link, original, IntPtr.Zero));
+
+            var clusterBytes = WindowsVolumePaths.GetAllocationUnitBytes(root.Root.FullName);
+            var expectedDefaultAlloc = (1 + (payload.Length - 1) / clusterBytes) * clusterBytes;
+            var reader = new DirectoryAllocationReader(new DirectoryAllocationIndex(64), clusterBytes, probeNamedStreams: false);
+            var folders = new List<string>();
+            Assert.True(reader.TryRead(root.FullName, 0, folders, null, CancellationToken.None,
+                out var logical, out var allocated, out var files, out var incomplete));
+
+            Assert.Equal(2, files);
+            Assert.Equal(payload.Length * 2L, logical);
+            Assert.Equal(expectedDefaultAlloc, allocated);
+            Assert.False(incomplete);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     private static void WriteNamedStream(string path, byte[] bytes)
     {
         using var stream = CreateFile(path, 0x40000000, 7, IntPtr.Zero, 2, 0, IntPtr.Zero);

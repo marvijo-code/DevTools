@@ -90,7 +90,7 @@ public sealed class WslDiskServiceTests
             Assert.DoesNotContain('\u2014', content);
             Assert.DoesNotContain('\u2013', content);
 
-            var repoScript = Path.Combine(repoRoot, "ai-tools", "scripts", "compact-wsl-disks.ps1");
+            var repoScript = Path.Combine(repoRoot, "scripts", "compact-wsl-disks.ps1");
             Directory.CreateDirectory(Path.GetDirectoryName(repoScript)!);
             File.WriteAllText(repoScript, "# test script");
 

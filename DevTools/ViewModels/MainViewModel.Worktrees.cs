@@ -795,6 +795,8 @@ public sealed partial class MainViewModel
         }
 
         RaisePropertyChanged(nameof(WorktreesContextSummaryText));
+        RaisePropertyChanged(nameof(TopWorktreesPreview));
+        RaisePropertyChanged(nameof(HasTopWorktreesPreview));
         RaisePropertyChanged(nameof(SelectedWorktreeSafetyText));
         if (_activeTab == MainContentTab.Worktrees)
         {

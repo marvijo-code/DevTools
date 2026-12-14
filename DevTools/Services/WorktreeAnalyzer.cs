@@ -13,13 +13,14 @@ namespace DevTools.Services;
 /// </summary>
 public sealed class WorktreeAnalyzer
 {
-    private const int GitStatusFallbackConcurrency = 6;
-    private const int GitHistoryConcurrency = 6;
+    private static readonly int GitStatusFallbackConcurrency = Math.Clamp(Environment.ProcessorCount, 8, 16);
+    private const int GitHistoryConcurrency = 12;
     private const int PatchComparisonCommitLimit = 300;
     private const int PatchComparisonBehindLimit = 500;
-    private const int PatchComparisonTimeoutSeconds = 15;
+    private const int PatchComparisonTimeoutSeconds = 6;
     private const int RevListBatchMaxCommits = 20_000;
-    private const int FetchTimeoutSeconds = 20;
+    private const int FetchTimeoutSeconds = 8;
+    private static readonly TimeSpan FetchFreshnessWindow = TimeSpan.FromSeconds(120);
     private const long ProgressReportIntervalMs = 150;
     private readonly GitHubApiClient _gitHubApiClient;
     private readonly DiskUsageAnalyzer _diskUsageAnalyzer;
@@ -112,9 +113,9 @@ public sealed class WorktreeAnalyzer
         }
 
         // Launch ALL independent phases concurrently:
-        // 1. Parallel `git fetch origin --prune --quiet` across all repositories + fast Rust ref reload.
+        // 1. Parallel `git fetch origin --prune --no-tags --quiet` (skipping recently fetched repos) + fast Rust ref reload.
         // 2. Batched `git log --no-walk --format=%H%x09%T%x09%cI` across all repositories (gives both HEAD tree SHA + lastCommitAt!).
-        // 3. Batched GitHub GraphQL PR lookups across all repositories with GitHub remotes.
+        // 3. Per-repository batched GitHub GraphQL PR lookups (never blocking all repos on one global barrier).
         var fetchTasks = repositories.ToDictionary(
             repo => repo.Path,
             repo => FetchAndBuildContextAsync(repo, cancellationToken),
@@ -125,43 +126,47 @@ public sealed class WorktreeAnalyzer
             repo => LoadCommitMetadataBatchAsync(repo, cancellationToken),
             StringComparer.OrdinalIgnoreCase);
 
-        var prPreloadTask = PreloadAllPullRequestsAsync(repositories, pullRequestLookup, cancellationToken);
+        var prTasksByRepo = StartPullRequestPreloads(repositories, pullRequestLookup, cancellationToken);
 
-        // Wait for batched commit metadata first so Rust gets exact HEAD tree SHAs for zero-spawn git status.
+        // Wait for batched commit metadata first (~1s) so Rust gets exact HEAD tree SHAs for zero-spawn git status.
         var commitMetaByRepo = new Dictionary<string, Dictionary<string, CommitMetadata>>(StringComparer.OrdinalIgnoreCase);
         foreach (var repo in repositories)
         {
             commitMetaByRepo[repo.Path] = await commitMetaTasks[repo.Path];
         }
 
-        // Run pure-Rust status ONLY (MeasureSize=false) so all verdicts become actionable in seconds without
-        // blocking on 100+ GB of node_modules/Library folder sizing (sizes stream in asynchronously afterward).
+        // Overlap pure-Rust status scan WITH per-repo fetch + PR preload + git history analysis!
+        // ComputeRepositoryAnalysesAsync does not depend on dirtyCounts; we merge dirtyCounts when applying verdicts.
         var scanClock = Stopwatch.StartNew();
-        var (dirtyCounts, rustResolvedCount, gitFallbackCount) = await ScanAllWorktreesStatusAsync(
+        var statusScanTask = ScanAllWorktreesStatusAsync(
             repositories,
             commitMetaByRepo,
             ReportProgressThrottled,
             cancellationToken);
+
+        var repoHistoryTasks = repositories.Select(async repo =>
+        {
+            var context = await fetchTasks[repo.Path];
+            if (prTasksByRepo.TryGetValue(repo.Path, out var prTask))
+            {
+                await prTask;
+            }
+
+            var commitMeta = commitMetaByRepo[repo.Path];
+            var analysisResults = await Task.Run(
+                () => ComputeRepositoryAnalysesAsync(repo, context, commitMeta, pullRequestLookup, cancellationToken),
+                cancellationToken);
+            return (Repo: repo, Results: analysisResults);
+        }).ToList();
+
+        var (dirtyCounts, rustResolvedCount, gitFallbackCount) = await statusScanTask;
         scanClock.Stop();
 
         ReportProgressThrottled(
             $"Checked git status for {items.Count} worktrees ({rustResolvedCount} Rust native, {gitFallbackCount} git fallback). Finishing origin & history...",
             force: true);
 
-        // Wait for parallel PR batching, then stream each repository's verdicts to the UI as soon as its fetch completes!
-        await prPreloadTask;
-
         var completedCount = 0;
-        var repoHistoryTasks = repositories.Select(async repo =>
-        {
-            var context = await fetchTasks[repo.Path];
-            var commitMeta = commitMetaByRepo[repo.Path];
-            var analysisResults = await Task.Run(
-                () => ComputeRepositoryAnalysesAsync(repo, context, commitMeta, dirtyCounts, pullRequestLookup, cancellationToken),
-                cancellationToken);
-            return (Repo: repo, Results: analysisResults);
-        }).ToList();
-
         while (repoHistoryTasks.Count > 0)
         {
             var finishedTask = await Task.WhenAny(repoHistoryTasks);
@@ -171,9 +176,12 @@ public sealed class WorktreeAnalyzer
             // Apply analysis verdicts on the caller's SynchronizationContext (UI thread) as each repo finishes.
             foreach (var result in results)
             {
+                int? dirtyCount = result.Item.IsMissing
+                    ? null
+                    : (dirtyCounts.TryGetValue(result.Item.Path, out var dc) ? dc : null);
                 result.Item.ApplyAnalysis(
                     result.Verdict,
-                    result.DirtyCount,
+                    dirtyCount,
                     result.AheadCount,
                     result.LastCommitAt,
                     result.IsHeadOnAnyBranch);
@@ -427,40 +435,54 @@ public sealed class WorktreeAnalyzer
 
                 cancellationToken.ThrowIfCancellationRequested();
 
-                foreach (var (item, outcome) in needsFallback)
+                if (needsFallback.Count > 0)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var force = item.IsDirty && explicitApprovalGranted;
-                    var arguments = new List<string> { "worktree", "remove" };
-                    if (force)
+                    using var fallbackGate = new SemaphoreSlim(4, 4);
+                    var fallbackTasks = needsFallback.Select(async entry =>
                     {
-                        arguments.Add("--force");
-                    }
-
-                    arguments.Add(item.Path);
-                    var fallbackResult = await RunGitAsync(item.RepositoryPath, arguments, cancellationToken, timeoutSeconds: 30);
-                    var fallbackGone = fallbackResult.ExitCode == 0 || !Directory.Exists(item.Path);
-
-                    lock (resultsLock)
-                    {
-                        if (fallbackGone)
+                        var (item, outcome) = entry;
+                        await fallbackGate.WaitAsync(cancellationToken);
+                        try
                         {
-                            removed.Add(item);
-                            bytesFreed += outcome.BytesFreed > 0 ? outcome.BytesFreed : (item.SizeBytes ?? 0);
-                            touchedRepos.Add(item.RepositoryPath);
-                            completed++;
-                            progress?.Report(new WorktreeBulkProgress(completed, targets.Count, bytesFreed, item.Path, item, Succeeded: true));
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var force = item.IsDirty && explicitApprovalGranted;
+                            var arguments = new List<string> { "worktree", "remove" };
+                            if (force)
+                            {
+                                arguments.Add("--force");
+                            }
+
+                            arguments.Add(item.Path);
+                            var fallbackResult = await RunGitAsync(item.RepositoryPath, arguments, cancellationToken, timeoutSeconds: 30);
+                            var fallbackGone = fallbackResult.ExitCode == 0 || !Directory.Exists(item.Path);
+
+                            lock (resultsLock)
+                            {
+                                if (fallbackGone)
+                                {
+                                    removed.Add(item);
+                                    bytesFreed += outcome.BytesFreed > 0 ? outcome.BytesFreed : (item.SizeBytes ?? 0);
+                                    touchedRepos.Add(item.RepositoryPath);
+                                    completed++;
+                                    progress?.Report(new WorktreeBulkProgress(completed, targets.Count, bytesFreed, item.Path, item, Succeeded: true));
+                                }
+                                else
+                                {
+                                    var detail = string.IsNullOrWhiteSpace(fallbackResult.Error)
+                                        ? $"{outcome.Skipped:N0} locked or protected item(s) remained."
+                                        : FirstLine(fallbackResult.Error);
+                                    failed.Add((item, $"Could not remove {item.Path}: {detail}"));
+                                    completed++;
+                                    progress?.Report(new WorktreeBulkProgress(completed, targets.Count, bytesFreed, item.Path, item, Succeeded: false));
+                                }
+                            }
                         }
-                        else
+                        finally
                         {
-                            var detail = string.IsNullOrWhiteSpace(fallbackResult.Error)
-                                ? $"{outcome.Skipped:N0} locked or protected item(s) remained."
-                                : FirstLine(fallbackResult.Error);
-                            failed.Add((item, $"Could not remove {item.Path}: {detail}"));
-                            completed++;
-                            progress?.Report(new WorktreeBulkProgress(completed, targets.Count, bytesFreed, item.Path, item, Succeeded: false));
+                            fallbackGate.Release();
                         }
-                    }
+                    });
+                    await Task.WhenAll(fallbackTasks);
                 }
             }
         }
@@ -794,14 +816,16 @@ public sealed class WorktreeAnalyzer
         }
     }
 
-    private static async Task PreloadAllPullRequestsAsync(
+    private static Dictionary<string, Task> StartPullRequestPreloads(
         IReadOnlyList<RepositoryWorktrees> repositories,
         PullRequestLookup pullRequestLookup,
         CancellationToken cancellationToken)
     {
+        var tasksByRepo = new Dictionary<string, Task>(StringComparer.OrdinalIgnoreCase);
         var repoRequests = repositories
             .Where(repo => repo.GitHubRepository is not null)
             .Select(repo => (
+                RepoPath: repo.Path,
                 Repo: repo.GitHubRepository!,
                 Branches: repo.Items
                     .Where(item => !item.IsMissing && !item.IsDetached && !string.IsNullOrWhiteSpace(item.Branch))
@@ -813,30 +837,59 @@ public sealed class WorktreeAnalyzer
 
         if (repoRequests.Count == 0)
         {
-            return;
+            return tasksByRepo;
         }
 
-        // Probe the first repository first so a missing token or outage fails once cleanly without firing N concurrent errors.
-        await pullRequestLookup.PreloadRepositoryAsync(repoRequests[0].Repo, repoRequests[0].Branches, cancellationToken);
-        if (pullRequestLookup.FailureMessage is not null || repoRequests.Count == 1)
+        // Probe the first repository so a missing token or outage fails once cleanly without firing N concurrent errors,
+        // while allowing every subsequent repo's PR preload & history analysis to proceed independently as soon as ready.
+        var first = repoRequests[0];
+        var firstTask = pullRequestLookup.PreloadRepositoryAsync(first.Repo, first.Branches, cancellationToken);
+        tasksByRepo[first.RepoPath] = firstTask;
+
+        if (repoRequests.Count == 1)
         {
-            return;
+            return tasksByRepo;
         }
 
-        using var gate = new SemaphoreSlim(4, 4);
-        var tasks = repoRequests.Skip(1).Select(async entry =>
+        var gate = new SemaphoreSlim(4, 4);
+        var remaining = repoRequests.Count - 1;
+        foreach (var entry in repoRequests.Skip(1))
         {
-            await gate.WaitAsync(cancellationToken);
-            try
+            var captured = entry;
+            tasksByRepo[captured.RepoPath] = Task.Run(async () =>
             {
-                await pullRequestLookup.PreloadRepositoryAsync(entry.Repo, entry.Branches, cancellationToken);
-            }
-            finally
-            {
-                gate.Release();
-            }
-        });
-        await Task.WhenAll(tasks);
+                try
+                {
+                    await firstTask;
+                    if (pullRequestLookup.FailureMessage is not null)
+                    {
+                        return;
+                    }
+
+                    await gate.WaitAsync(cancellationToken);
+                    try
+                    {
+                        if (pullRequestLookup.FailureMessage is null)
+                        {
+                            await pullRequestLookup.PreloadRepositoryAsync(captured.Repo, captured.Branches, cancellationToken);
+                        }
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                }
+                finally
+                {
+                    if (Interlocked.Decrement(ref remaining) == 0)
+                    {
+                        gate.Dispose();
+                    }
+                }
+            }, cancellationToken);
+        }
+
+        return tasksByRepo;
     }
 
     /// <summary>
@@ -1055,7 +1108,6 @@ public sealed class WorktreeAnalyzer
         RepositoryWorktrees repository,
         RepositoryContext context,
         Dictionary<string, CommitMetadata> commitMeta,
-        Dictionary<string, int?> dirtyCounts,
         PullRequestLookup pullRequestLookup,
         CancellationToken cancellationToken)
     {
@@ -1164,51 +1216,53 @@ public sealed class WorktreeAnalyzer
         }
 
         var uniqueCountBySha = new ConcurrentDictionary<string, int?>(StringComparer.OrdinalIgnoreCase);
-        if (cherryNeededShas.Count > 0)
-        {
-            using var cherryGate = new SemaphoreSlim(GitHistoryConcurrency, GitHistoryConcurrency);
-            var cherryTasks = cherryNeededShas.Select(async sha =>
+        var cherryWorkTask = cherryNeededShas.Count == 0
+            ? Task.CompletedTask
+            : Task.Run(async () =>
             {
-                await cherryGate.WaitAsync(cancellationToken);
-                try
+                using var cherryGate = new SemaphoreSlim(GitHistoryConcurrency, GitHistoryConcurrency);
+                var cherryTasks = cherryNeededShas.Select(async sha =>
                 {
-                    // `git cherry` hashes every upstream commit in merge-base..base, so a branch thousands of
-                    // commits behind base (e.g. an old fork/detached worktree) can stall for minutes. Cap the
-                    // behind distance first with a bounded `--max-count` probe (leaving uniqueCommitCount=null
-                    // safely refuses to mark the worktree merged).
-                    var behind = await RunGitAsync(
-                        context.Path,
-                        ["--no-optional-locks", "rev-list", "--count", $"--max-count={PatchComparisonBehindLimit + 1}", $"{sha}..{context.BaseReference}"],
-                        cancellationToken,
-                        timeoutSeconds: PatchComparisonTimeoutSeconds);
-                    if (behind.ExitCode == 0 &&
-                        int.TryParse(behind.Lines.FirstOrDefault(), out var behindCount) &&
-                        behindCount > PatchComparisonBehindLimit)
+                    await cherryGate.WaitAsync(cancellationToken);
+                    try
                     {
-                        AppLog.Info(
-                            $"Skipped git cherry for {sha[..Math.Min(10, sha.Length)]} in {context.Path}: " +
-                            $"more than {PatchComparisonBehindLimit} commits behind {context.BaseReference}.");
-                        return;
+                        // `git cherry` hashes every upstream commit in merge-base..base, so a branch thousands of
+                        // commits behind base (e.g. an old fork/detached worktree) can stall for minutes. Cap the
+                        // behind distance first with a bounded `--max-count` probe (leaving uniqueCommitCount=null
+                        // safely refuses to mark the worktree merged).
+                        var behind = await RunGitAsync(
+                            context.Path,
+                            ["--no-optional-locks", "rev-list", "--count", $"--max-count={PatchComparisonBehindLimit + 1}", $"{sha}..{context.BaseReference}"],
+                            cancellationToken,
+                            timeoutSeconds: PatchComparisonTimeoutSeconds);
+                        if (behind.ExitCode == 0 &&
+                            int.TryParse(behind.Lines.FirstOrDefault(), out var behindCount) &&
+                            behindCount > PatchComparisonBehindLimit)
+                        {
+                            AppLog.Info(
+                                $"Skipped git cherry for {sha[..Math.Min(10, sha.Length)]} in {context.Path}: " +
+                                $"more than {PatchComparisonBehindLimit} commits behind {context.BaseReference}.");
+                            return;
+                        }
+
+                        var cherry = await RunGitAsync(
+                            context.Path,
+                            ["--no-optional-locks", "cherry", context.BaseReference, sha],
+                            cancellationToken,
+                            timeoutSeconds: PatchComparisonTimeoutSeconds);
+                        uniqueCountBySha[sha] = cherry.ExitCode == 0
+                            ? cherry.Lines.Count(line => line.StartsWith('+'))
+                            : null;
                     }
+                    finally
+                    {
+                        cherryGate.Release();
+                    }
+                });
+                await Task.WhenAll(cherryTasks);
+            }, cancellationToken);
 
-                    var cherry = await RunGitAsync(
-                        context.Path,
-                        ["--no-optional-locks", "cherry", context.BaseReference, sha],
-                        cancellationToken,
-                        timeoutSeconds: PatchComparisonTimeoutSeconds);
-                    uniqueCountBySha[sha] = cherry.ExitCode == 0
-                        ? cherry.Lines.Count(line => line.StartsWith('+'))
-                        : null;
-                }
-                finally
-                {
-                    cherryGate.Release();
-                }
-            });
-            await Task.WhenAll(cherryTasks);
-        }
-
-        // Check detached `isHeadOnAnyBranch` ONLY for detached worktrees not already contained in base or directly at a ref tip.
+        // Check detached `isHeadOnAnyBranch` concurrently with `git cherry` ONLY for detached worktrees not already contained in base or directly at a ref tip.
         var detachedCheckShas = activeItems
             .Where(item =>
                 item.IsDetached &&
@@ -1219,27 +1273,31 @@ public sealed class WorktreeAnalyzer
             .ToList();
 
         var isHeadOnAnyBranchBySha = new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-        if (detachedCheckShas.Count > 0)
-        {
-            using var detachedGate = new SemaphoreSlim(GitHistoryConcurrency, GitHistoryConcurrency);
-            var detachedTasks = detachedCheckShas.Select(async sha =>
+        var detachedWorkTask = detachedCheckShas.Count == 0
+            ? Task.CompletedTask
+            : Task.Run(async () =>
             {
-                await detachedGate.WaitAsync(cancellationToken);
-                try
+                using var detachedGate = new SemaphoreSlim(GitHistoryConcurrency, GitHistoryConcurrency);
+                var detachedTasks = detachedCheckShas.Select(async sha =>
                 {
-                    var containing = await RunGitAsync(
-                        context.Path,
-                        ["--no-optional-locks", "for-each-ref", "--count=1", "--contains", sha, "refs/heads", "refs/remotes"],
-                        cancellationToken);
-                    isHeadOnAnyBranchBySha[sha] = containing.ExitCode != 0 || containing.Lines.Any(line => !string.IsNullOrWhiteSpace(line));
-                }
-                finally
-                {
-                    detachedGate.Release();
-                }
-            });
-            await Task.WhenAll(detachedTasks);
-        }
+                    await detachedGate.WaitAsync(cancellationToken);
+                    try
+                    {
+                        var containing = await RunGitAsync(
+                            context.Path,
+                            ["--no-optional-locks", "for-each-ref", "--count=1", "--contains", sha, "refs/heads", "refs/remotes"],
+                            cancellationToken);
+                        isHeadOnAnyBranchBySha[sha] = containing.ExitCode != 0 || containing.Lines.Any(line => !string.IsNullOrWhiteSpace(line));
+                    }
+                    finally
+                    {
+                        detachedGate.Release();
+                    }
+                });
+                await Task.WhenAll(detachedTasks);
+            }, cancellationToken);
+
+        await Task.WhenAll(cherryWorkTask, detachedWorkTask);
 
         // Assemble final verdicts.
         foreach (var item in activeItems)
@@ -1275,7 +1333,6 @@ public sealed class WorktreeAnalyzer
                 }
             }
 
-            dirtyCounts.TryGetValue(item.Path, out var dirtyCount);
             var lastCommitAt = commitMeta.TryGetValue(item.HeadSha, out var cm) ? cm.CommitDate : null;
 
             var verdict = WorktreeGit.Classify(
@@ -1290,7 +1347,7 @@ public sealed class WorktreeAnalyzer
                 remoteBranchExists,
                 prsByItem[item.Path]);
 
-            results.Add(new ComputedWorktreeAnalysis(item, verdict, dirtyCount, aheadCount, lastCommitAt, isHeadOnAnyBranch));
+            results.Add(new ComputedWorktreeAnalysis(item, verdict, null, aheadCount, lastCommitAt, isHeadOnAnyBranch));
         }
 
         return results;
@@ -1480,11 +1537,34 @@ public sealed class WorktreeAnalyzer
         return visited.Count;
     }
 
+    private static bool IsFetchHeadFresh(string repositoryPath)
+    {
+        try
+        {
+            var fetchHead = Path.Combine(repositoryPath, ".git", "FETCH_HEAD");
+            if (!File.Exists(fetchHead))
+            {
+                return false;
+            }
+
+            var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(fetchHead);
+            return age >= TimeSpan.Zero && age < FetchFreshnessWindow;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static async Task<RepositoryContext> FetchAndBuildContextAsync(RepositoryWorktrees repository, CancellationToken cancellationToken)
     {
         // Merged-or-not is judged against origin, so stale remote refs would only ever under-report merges.
-        // All repositories fetch concurrently with a bounded timeout; a failed fetch (offline, VPN down) is safe to ignore.
-        await RunGitAsync(repository.Path, ["fetch", "origin", "--prune", "--quiet"], cancellationToken, timeoutSeconds: FetchTimeoutSeconds);
+        // Skip network fetch when .git/FETCH_HEAD is already fresh (< 120s) so back-to-back refreshes are instant;
+        // otherwise fetch concurrently with --no-tags and a tight timeout (offline/VPN failures are safe to ignore).
+        if (!IsFetchHeadFresh(repository.Path))
+        {
+            await RunGitAsync(repository.Path, ["fetch", "origin", "--prune", "--no-tags", "--quiet"], cancellationToken, timeoutSeconds: FetchTimeoutSeconds);
+        }
 
         if (NativeFastEngine.IsAvailable)
         {

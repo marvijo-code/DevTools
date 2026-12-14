@@ -5,9 +5,10 @@ using Microsoft.Win32.SafeHandles;
 
 namespace DevTools.Services.FolderSizes;
 
-internal readonly record struct ScanResources(int LogicalProcessors, long? MemoryHeadroom)
+internal readonly record struct ScanResources(int LogicalProcessors, long? MemoryHeadroom, long? CommitHeadroom = null)
 {
     private const int MiB = 1024 * 1024;
+    private const long MinFreeCommitReserveBytes = 512L * MiB;
     private const int FolderMftBytesPerRecord = 50;
     private const uint StorageQueryProperty = 0x002D1400;
     private const int DeviceSeekPenaltyProperty = 7;
@@ -15,7 +16,8 @@ internal readonly record struct ScanResources(int LogicalProcessors, long? Memor
     public static ScanResources Capture()
     {
         var headroom = OperatingSystem.IsWindows() ? NativeResourceApi.ReadMemoryHeadroom() : null;
-        return new ScanResources(Environment.ProcessorCount, headroom);
+        var commitHeadroom = OperatingSystem.IsWindows() ? NativeResourceApi.ReadCommitHeadroom() : null;
+        return new ScanResources(Environment.ProcessorCount, headroom, commitHeadroom);
     }
 
     internal static bool CanDeferLargestFileNames(int recordCount, int requestedFiles) =>
@@ -32,24 +34,26 @@ internal readonly record struct ScanResources(int LogicalProcessors, long? Memor
 
     internal int LimitParallelFolderMft(int parallelism, int largestRecordCount)
     {
-        if (largestRecordCount <= 0 || MemoryHeadroom is not long available)
+        var tableHeadroom = CommitHeadroom ?? MemoryHeadroom;
+        if (largestRecordCount <= 0 || tableHeadroom is not long available)
         {
             return 1;
         }
 
-        // A shared MFT plan needs half its share free. Keep extra margin for the walk starting first.
+        // A shared MFT plan needs headroom for concurrent tables. Keep extra margin for the walk starting first.
         var estimatedBytes = (long)largestRecordCount * FolderMftBytesPerRecord;
         return (int)Math.Clamp(available / 3 / estimatedBytes, 1, parallelism);
     }
 
     internal ScanResources ShareVolumeBudget(int volumeShare) =>
-        new(Math.Max(1, LogicalProcessors / volumeShare), MemoryHeadroom / volumeShare);
+        new(Math.Max(1, LogicalProcessors / volumeShare), MemoryHeadroom / volumeShare, CommitHeadroom / volumeShare);
 
     public int WalkWorkerCount(bool? seekPenalty, bool prioritize, int volumeShare = 1)
     {
         var cpuBudget = prioritize ? LogicalProcessors - 1 : LogicalProcessors / 2;
         var cpuLimit = Math.Max(1, cpuBudget / volumeShare);
-        var memoryLimit = MemoryHeadroom is long available
+        var effectiveHeadroom = CommitHeadroom ?? MemoryHeadroom;
+        var memoryLimit = effectiveHeadroom is long available
             ? (int)Math.Clamp(available / (128L * MiB * volumeShare), 1, 12)
             : Math.Max(1, 4 / volumeShare);
         var deviceLimit = seekPenalty switch
@@ -79,17 +83,32 @@ internal readonly record struct ScanResources(int LogicalProcessors, long? Memor
     public (int ChunkBytes, int Parsers, int QueueCapacity, int CarryBytes) MftPlan(
         int records, long initializedBytes, int clusterBytes, int recordBytes, bool includeFileNames, bool deferFileNames = false)
     {
-        // Estimate the indexed columns, temporary tree indexes and decoded names. Leave half of the
-        // available commit and physical memory alone so a drive refresh can coexist with other apps.
+        // Estimate the indexed columns, temporary tree indexes and decoded names.
+        // When Windows commit headroom is provided separately from physical headroom (Windows often keeps
+        // free physical RAM small via Standby cache while gigabytes of commit remain available), judge
+        // table fit against commit headroom while still sizing read buffers modestly from physical headroom.
         var bytesPerRecord = includeFileNames ? (deferFileNames ? 48 : 100) : FolderMftBytesPerRecord;
         var estimatedTableBytes = (long)records * bytesPerRecord;
-        if (MemoryHeadroom is long available && estimatedTableBytes > available / 2)
+        if (CommitHeadroom is long commitAvailable)
+        {
+            if (estimatedTableBytes > commitAvailable * 3 / 4 || commitAvailable - estimatedTableBytes < MinFreeCommitReserveBytes)
+            {
+                throw new InsufficientMemoryException("Available memory is too low for an in-memory NTFS table.");
+            }
+        }
+        else if (MemoryHeadroom is long available && estimatedTableBytes > available / 2)
         {
             throw new InsufficientMemoryException("Available memory is too low for an in-memory NTFS table.");
         }
 
         var bufferBudget = 64L * MiB;
-        if (MemoryHeadroom is long headroom)
+        if (CommitHeadroom is long commitHeadroom)
+        {
+            var commitRemaining = commitHeadroom - estimatedTableBytes;
+            var bufferHeadroom = MemoryHeadroom is long phys ? Math.Min(phys, commitRemaining) : commitRemaining;
+            bufferBudget = Math.Min(Math.Clamp(bufferHeadroom / 16, 6L * MiB, 192L * MiB), Math.Max(6L * MiB, commitRemaining / 2));
+        }
+        else if (MemoryHeadroom is long headroom)
         {
             var remaining = headroom - estimatedTableBytes;
             bufferBudget = Math.Min(Math.Clamp(remaining / 16, 6L * MiB, 192L * MiB), remaining / 2);

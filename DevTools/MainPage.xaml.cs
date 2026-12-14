@@ -388,8 +388,6 @@ public sealed partial class MainPage : Page
     private async void NavigateToDisk_Click(object sender, RoutedEventArgs e)
     {
         ViewModel.ShowDiskUsage();
-        DiskScroll.ChangeView(null, 0, null, true);
-        DiskScroll.Focus(FocusState.Programmatic);
         await ViewModel.EnsureDiskUsageLoadedAsync(CancellationToken.None);
     }
 
@@ -1371,10 +1369,7 @@ public sealed partial class MainPage : Page
         lines.Add(string.Empty);
         lines.Add($"Total reclaimable: {DiskCleanupService.FormatSize(preview.Report.TotalReclaimableBytes)}");
         lines.Add(string.Empty);
-        lines.Add("Kept: every video master, the release folder, episode.json, and the top-level files of a published episode.");
-        lines.Add("Deleted: package caches, build output in stale checkouts, and the intermediate folders of already-published video episodes (work, runs, node_modules, video, captures, audio, slides, review, edit, ledgers, prompts, scripts, transcript, verification, toolkit, vps-setup, shorts).");
-        lines.Add(string.Empty);
-        lines.Add("This cannot be undone. Caches and build output come back on the next install or build.");
+        lines.Add("This runs your configured cleanup script with -Execute. Deleted caches and build outputs cannot be undone.");
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -1383,9 +1378,20 @@ public sealed partial class MainPage : Page
         ViewModel.BiggestFilesScanRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
     }
 
-    private void SetBiggestFilesRootDev_Click(object sender, RoutedEventArgs e)
+    private void SetBiggestFilesRootActiveFolder_Click(object sender, RoutedEventArgs e)
     {
-        ViewModel.BiggestFilesScanRoot = @"C:\dev";
+        var active = ViewModel.FolderBrowserPath;
+        ViewModel.BiggestFilesScanRoot = !string.IsNullOrWhiteSpace(active)
+            ? active
+            : Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+    }
+
+    private void SetBiggestFilesRootUserProfile_Click(object sender, RoutedEventArgs e)
+    {
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        ViewModel.BiggestFilesScanRoot = !string.IsNullOrWhiteSpace(profile)
+            ? profile
+            : Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
     }
 
     private async void RestartAsAdmin_Click(object sender, RoutedEventArgs e)
@@ -1647,13 +1653,13 @@ public sealed partial class MainPage : Page
         }
         RunStatusBadge.Visibility = isWorkflowVisible && ViewModel.HasSelectedRun ? Visibility.Visible : Visibility.Collapsed;
 
-        ApplyTabButtonState(ResourcesNavigationButton, isResourcesVisible);
-        ApplyTabButtonState(ProcessesNavigationButton, isKillVisible);
-        ApplyTabButtonState(RunsNavigationButton, isWorkflowVisible);
-        ApplyTabButtonState(StorageNavigationButton, isDiskVisible);
-        ApplyTabButtonState(OpenWorkNavigationButton, isOpenWorkVisible);
-        ApplyTabButtonState(WorktreesNavigationButton, isWorktreesVisible);
-        ApplyTabButtonState(ProjectsNavigationButton, isProjectsVisible);
+        ApplyTabButtonState(ResourcesNavigationButton, ResourcesActiveBackdrop, ResourcesActiveIndicator, isResourcesVisible);
+        ApplyTabButtonState(ProcessesNavigationButton, ProcessesActiveBackdrop, ProcessesActiveIndicator, isKillVisible);
+        ApplyTabButtonState(RunsNavigationButton, RunsActiveBackdrop, RunsActiveIndicator, isWorkflowVisible);
+        ApplyTabButtonState(StorageNavigationButton, StorageActiveBackdrop, StorageActiveIndicator, isDiskVisible);
+        ApplyTabButtonState(OpenWorkNavigationButton, OpenWorkActiveBackdrop, OpenWorkActiveIndicator, isOpenWorkVisible);
+        ApplyTabButtonState(WorktreesNavigationButton, WorktreesActiveBackdrop, WorktreesActiveIndicator, isWorktreesVisible);
+        ApplyTabButtonState(ProjectsNavigationButton, ProjectsActiveBackdrop, ProjectsActiveIndicator, isProjectsVisible);
     }
 
     private void EnsureSelectedProcessDetailsLoaded()
@@ -1990,6 +1996,14 @@ public sealed partial class MainPage : Page
         }
     }
 
+    private void SelectPreviewOpenPullRequest_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: OpenPullRequestItem item })
+        {
+            ViewModel.SelectOpenPullRequest(item);
+        }
+    }
+
     private void SelectWorktree_Tapped(object sender, TappedRoutedEventArgs e)
     {
         if (sender is FrameworkElement { DataContext: WorktreeItem item })
@@ -1998,9 +2012,25 @@ public sealed partial class MainPage : Page
         }
     }
 
+    private void SelectPreviewWorktree_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: WorktreeItem item })
+        {
+            ViewModel.SelectWorktree(item);
+        }
+    }
+
     private void SelectProject_Tapped(object sender, TappedRoutedEventArgs e)
     {
         if (sender is FrameworkElement { DataContext: ProjectCleanItem item })
+        {
+            ViewModel.SelectProject(item);
+        }
+    }
+
+    private void SelectPreviewProject_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: ProjectCleanItem item })
         {
             ViewModel.SelectProject(item);
         }
@@ -2019,33 +2049,12 @@ public sealed partial class MainPage : Page
         ViewModel.StatusMessage = $"Copied: {text}";
     }
 
-    private static void ApplyTabButtonState(Button button, bool isActive)
+    private static void ApplyTabButtonState(Button button, Border activeBackdrop, Border activeIndicator, bool isActive)
     {
-        button.Opacity = isActive ? 1.0 : 0.72;
-        button.BorderThickness = isActive ? new Thickness(2) : new Thickness(1);
+        activeBackdrop.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
+        activeIndicator.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
+        button.Opacity = isActive ? 1.0 : 0.80;
         button.FontWeight = isActive ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-
-        if (Application.Current.Resources.TryGetValue(
-                isActive ? "ControlFillColorSecondaryBrush" : "ControlFillColorTransparentBrush",
-                out var background) &&
-            background is Brush backgroundBrush)
-        {
-            button.Background = backgroundBrush;
-        }
-
-        if (Application.Current.Resources.TryGetValue(
-                "TextFillColorPrimaryBrush",
-                out var foreground) &&
-            foreground is Brush foregroundBrush)
-        {
-            button.Foreground = foregroundBrush;
-            return;
-        }
-
-        button.Foreground = new SolidColorBrush(
-            isActive
-                ? Microsoft.UI.Colors.White
-                : Microsoft.UI.Colors.Black);
     }
 
     private void UpdateRunDetailsExpanders()

@@ -1,3 +1,5 @@
+using DevTools.Services.BiggestFiles;
+
 namespace DevTools.Services.FolderSizes;
 
 /// <summary>A directory ranked by the total size of the files beneath it.</summary>
@@ -20,7 +22,10 @@ public sealed record FolderSizeProgress(
     long RecordCount,
     TimeSpan Elapsed,
     IReadOnlyList<FolderSizeHit> CurrentTop,
-    bool IsCompleted);
+    bool IsCompleted)
+{
+    public IReadOnlyList<FileSizeHit>? BiggestFilesSoFar { get; init; }
+}
 
 /// <summary>Final result of a folder-size scan.</summary>
 public sealed record FolderSizeResult(
@@ -51,6 +56,7 @@ public sealed record FolderScanProgress(
     long ItemsSeen,
     TimeSpan Elapsed)
 {
+    public IReadOnlyList<FileSizeHit>? BiggestFilesSoFar { get; init; }
     internal IReadOnlyList<CompletedFolderSize> CompletedFolders { get; init; } = [];
     internal IReadOnlyList<LiveFolderSize> LiveSubfolders { get; init; } = [];
     internal ParallelFolderWalker.LogicalFolderWalk? LiveWalk { get; init; }

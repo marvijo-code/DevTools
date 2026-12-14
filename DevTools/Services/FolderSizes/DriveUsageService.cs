@@ -78,7 +78,10 @@ public readonly record struct VolumeSpace(
 }
 
 /// <summary>Result of the all-folders scan of one drive.</summary>
-public sealed record DriveScanResult(DriveDescriptor Drive, FolderTree? Tree, string EngineName, string Note);
+public sealed record DriveScanResult(DriveDescriptor Drive, FolderTree? Tree, string EngineName, string Note)
+{
+    public IReadOnlyList<FileSizeHit> BiggestFiles { get; init; } = [];
+}
 
 /// <summary>
 /// Sizes folders on local fixed and removable volumes with the fastest engine that works, in this order:
@@ -283,7 +286,7 @@ public sealed class DriveUsageService
             progress?.Report(new FolderScanProgress(root, engine, message, 0, TimeSpan.Zero));
 
         // Try hashed persistent index cache + NTFS USN Journal incremental refresh first.
-        if (TryLoadOrRefreshCachedTree(drive, tryMft, notes, cancellationToken) is { } cachedResult)
+        if (TryLoadOrRefreshCachedTree(drive, tryMft, notes, progress, cancellationToken) is { } cachedResult)
         {
             return cachedResult;
         }
@@ -295,13 +298,16 @@ public sealed class DriveUsageService
             using var mftCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             mftCts.CancelAfter(MftTimeout);
             var mftProgress = new InlineProgress<FolderSizeProgress>(update => progress?.Report(new FolderScanProgress(
-                root, "NTFS MFT", $"Reading the NTFS Master File Table: {update.RecordsParsed:N0} of {update.RecordCount:N0} records.", update.RecordsParsed, update.Elapsed)));
-            var tree = await TryEngineAsync(
-                () => _mft.ScanTreeAsync(root, mftProgress, mftCts.Token, volumeShare),
-                "NTFS MFT", root, notes, cancellationToken).ConfigureAwait(false);
-            if (tree is not null)
+                root, "NTFS MFT", $"Reading the NTFS Master File Table: {update.RecordsParsed:N0} of {update.RecordCount:N0} records.", update.RecordsParsed, update.Elapsed)
             {
-                return Done(drive, tree, notes, usnBefore);
+                BiggestFilesSoFar = update.BiggestFilesSoFar
+            }));
+            var mftScan = await TryEngineAsync(
+                () => _mft.ScanTreeWithBiggestFilesAsync(root, mftProgress, mftCts.Token, volumeShare, biggestFilesCount: 100),
+                "NTFS MFT", root, notes, cancellationToken).ConfigureAwait(false);
+            if (mftScan.Tree is not null)
+            {
+                return Done(drive, mftScan.Tree, notes, usnBefore, mftScan.BiggestFiles);
             }
         }
         else if (string.Equals(drive.FileSystem, "NTFS", StringComparison.OrdinalIgnoreCase))
@@ -311,21 +317,38 @@ public sealed class DriveUsageService
                 : "Not running as administrator, so the NTFS Master File Table fast path is off.");
         }
 
+        IReadOnlyList<FileSizeHit>? latestBiggestFiles = null;
+        var capturingProgress = new InlineProgress<FolderScanProgress>(update =>
+        {
+            if (update.BiggestFilesSoFar is { Count: > 0 } biggest)
+            {
+                latestBiggestFiles = biggest;
+            }
+
+            progress?.Report(update);
+        });
+
         FolderTree? logical = null;
         if (publishLogicalTree is not null && string.Equals(drive.FileSystem, "NTFS", StringComparison.OrdinalIgnoreCase))
         {
-            if (progress is null && Native.NativeFastEngine.IsAvailable)
+            var isVolumeRoot = WindowsVolumePaths.GetDevicePath(root) is not null;
+            if ((progress is null || isVolumeRoot) && Native.NativeFastEngine.IsAvailable)
             {
+                Report("Rust fast walk", $"Measuring logical folder sizes on {root} (Rust native)...");
                 logical = await TryEngineAsync(
                     () => Task.Run(() => Native.NativeFastEngine.TryWalkTreeNative(root, 0, cancellationToken)?.Tree!, cancellationToken),
                     "Rust fast walk", root, notes, cancellationToken).ConfigureAwait(false);
+                if (logical is not null)
+                {
+                    Report("Rust fast walk", $"Measured {logical.FolderCount:N0} folders on {root} (Rust native).");
+                }
             }
 
             if (logical is null)
             {
                 Report(ParallelFolderWalker.EngineName, $"Measuring logical folder sizes on {root}...");
                 logical = await TryEngineAsync(
-                    () => _walker.ScanVolumeAsync(root, progress, cancellationToken, volumeShare, measureAllocation: false),
+                    () => _walker.ScanVolumeAsync(root, capturingProgress, cancellationToken, volumeShare, measureAllocation: false),
                     "Logical folder walk", root, notes, cancellationToken).ConfigureAwait(false);
             }
             if (logical is not null)
@@ -337,11 +360,11 @@ public sealed class DriveUsageService
 
         Report(ParallelFolderWalker.EngineName, $"Measuring attributed allocation on {root}...");
         var walked = await TryEngineAsync(
-            () => _walker.ScanVolumeAsync(root, progress, cancellationToken, volumeShare),
+            () => _walker.ScanVolumeAsync(root, capturingProgress, cancellationToken, volumeShare),
             ParallelFolderWalker.EngineName, root, notes, cancellationToken).ConfigureAwait(false);
         var result = walked ?? logical;
         return result is not null
-            ? Done(drive, result, notes, usnCursor: null)
+            ? Done(drive, result, notes, usnCursor: null, biggestFiles: latestBiggestFiles)
             : new DriveScanResult(drive, null, "None", string.Join(" ", notes));
     }
 
@@ -351,18 +374,40 @@ public sealed class DriveUsageService
     public Task<FolderTree> WalkFolderAsync(string path, CancellationToken cancellationToken, bool measureAllocation = false) =>
         _walker.ScanPriorityFolderAsync(path, cancellationToken, measureAllocation);
 
+    private static readonly TimeSpan UsnVerifiedCacheMaxAge = TimeSpan.FromDays(7);
+
     private static DriveScanResult? TryLoadOrRefreshCachedTree(
         DriveDescriptor drive,
         bool tryMft,
         List<string> notes,
+        IProgress<FolderScanProgress>? progress,
         CancellationToken cancellationToken)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        if (!FolderIndexCache.TryLoad(drive.RootPath, out var cachedTree, out var metadata) || metadata is null)
+        // When USN incremental verification is available (admin NTFS), allow loading caches up to 7 days old
+        // so NtfsUsnJournal.TryReadDelta can validate/refresh them in <200 ms instead of forcing a cold scan at 24h.
+        TimeSpan? maxAgeOverride = tryMft ? UsnVerifiedCacheMaxAge : null;
+        if (!FolderIndexCache.TryLoad(drive.RootPath, out var cachedTree, out var metadata, maxAgeOverride) || metadata is null)
         {
             return null;
         }
 
+        FolderIndexCache.TryLoadBiggestFiles(drive.RootPath, out var cachedBiggestFiles);
+        DriveScanResult CompleteCached(FolderTree tree)
+        {
+            if (cachedBiggestFiles is { Count: > 0 })
+            {
+                progress?.Report(new FolderScanProgress(drive.RootPath, tree.EngineName, "Loaded cached biggest files.", 0, clock.Elapsed)
+                {
+                    BiggestFilesSoFar = cachedBiggestFiles
+                });
+            }
+
+            return RefreshDriveSpace(drive, tree, notes, cachedBiggestFiles);
+        }
+
+        var cacheAge = DateTime.UtcNow - metadata.SizedAt.UtcDateTime;
+        var olderThanDefaultMaxAge = cacheAge > FolderIndexCache.MaxAge;
         var sizedLocal = metadata.SizedAt.ToLocalTime();
         if (tryMft && metadata.UsnJournalId != 0)
         {
@@ -378,10 +423,11 @@ public sealed class DriveUsageService
                     if (delta.NewNextUsn > metadata.NextUsn)
                     {
                         FolderIndexCache.SaveInBackground(drive.RootPath, cachedTree,
-                            new UsnJournalCursor(metadata.UsnJournalId, delta.NewNextUsn, metadata.LowestValidUsn));
+                            new UsnJournalCursor(metadata.UsnJournalId, delta.NewNextUsn, metadata.LowestValidUsn),
+                            biggestFiles: cachedBiggestFiles);
                     }
 
-                    return RefreshDriveSpace(drive, cachedTree, notes);
+                    return CompleteCached(cachedTree);
                 }
 
                 var updates = new List<(int Node, long NewDirectBytes, long NewDirectFiles)>(delta.ModifiedFileDirectories.Count);
@@ -412,9 +458,13 @@ public sealed class DriveUsageService
                     AppLog.Info($"Drive {drive.RootPath}: incrementally updated {updates.Count} changed folder(s) via USN journal in {clock.ElapsedMilliseconds} ms.");
                     notes.Add($"Incremental USN update ({updates.Count} changed folder(s) in {clock.ElapsedMilliseconds} ms).");
                     FolderIndexCache.SaveInBackground(drive.RootPath, updated,
-                        new UsnJournalCursor(metadata.UsnJournalId, delta.NewNextUsn, metadata.LowestValidUsn));
-                    return RefreshDriveSpace(drive, updated, notes);
+                        new UsnJournalCursor(metadata.UsnJournalId, delta.NewNextUsn, metadata.LowestValidUsn),
+                        biggestFiles: cachedBiggestFiles);
+                    return CompleteCached(updated);
                 }
+
+                AppLog.Info($"Drive {drive.RootPath}: USN incremental delta contained new/unindexed folders; running fresh scan.");
+                return null;
             }
             else
             {
@@ -423,10 +473,17 @@ public sealed class DriveUsageService
             }
         }
 
+        // Never serve an unverified cache that is older than the default 24h MaxAge.
+        if (olderThanDefaultMaxAge)
+        {
+            AppLog.Info($"Drive {drive.RootPath}: folder index cache is older than {FolderIndexCache.MaxAge.TotalHours:F0}h and has no USN cursor; rescanning.");
+            return null;
+        }
+
         clock.Stop();
         AppLog.Info($"Drive {drive.RootPath}: loaded SHA-256 verified folder index from {sizedLocal:yyyy-MM-dd HH:mm} in {clock.ElapsedMilliseconds} ms ({cachedTree.FolderCount:N0} folders, hash={metadata.TreeHash:X16}).");
         notes.Add($"Loaded verified index from {sizedLocal:yyyy-MM-dd HH:mm} ({cachedTree.FolderCount:N0} folders).");
-        return RefreshDriveSpace(drive, cachedTree, notes);
+        return CompleteCached(cachedTree);
     }
 
     private static bool TryMeasureDirectFiles(string directoryPath, out long directBytes, out long directFiles)
@@ -463,7 +520,11 @@ public sealed class DriveUsageService
         }
     }
 
-    private static DriveScanResult RefreshDriveSpace(DriveDescriptor drive, FolderTree tree, List<string> notes)
+    private static DriveScanResult RefreshDriveSpace(
+        DriveDescriptor drive,
+        FolderTree tree,
+        List<string> notes,
+        IReadOnlyList<FileSizeHit>? biggestFiles = null)
     {
         if (ReadVolumeSpace(drive.RootPath) is { } refreshed)
         {
@@ -474,18 +535,26 @@ public sealed class DriveUsageService
             notes.Add("Volume totals are from before the folder scan.");
         }
 
-        return new DriveScanResult(drive, tree, tree.EngineName, string.Join(" ", notes));
+        return new DriveScanResult(drive, tree, tree.EngineName, string.Join(" ", notes))
+        {
+            BiggestFiles = biggestFiles ?? []
+        };
     }
 
-    private static DriveScanResult Done(DriveDescriptor drive, FolderTree tree, List<string> notes, UsnJournalCursor? usnCursor = null)
+    private static DriveScanResult Done(
+        DriveDescriptor drive,
+        FolderTree tree,
+        List<string> notes,
+        UsnJournalCursor? usnCursor = null,
+        IReadOnlyList<FileSizeHit>? biggestFiles = null)
     {
         AppLog.Info($"Drive {drive.RootPath}: {tree.EngineName} sized {tree.FolderCount:N0} folders ({ByteFormatter.Format(tree.TotalBytes)} in {tree.TotalFiles:N0} files) in {tree.Elapsed.TotalSeconds:F1}s.");
-        FolderIndexCache.SaveInBackground(drive.RootPath, tree, usnCursor);
-        return RefreshDriveSpace(drive, tree, notes);
+        FolderIndexCache.SaveInBackground(drive.RootPath, tree, usnCursor, biggestFiles: biggestFiles);
+        return RefreshDriveSpace(drive, tree, notes, biggestFiles);
     }
 
-    private static async Task<FolderTree?> TryEngineAsync(
-        Func<Task<FolderTree>> run,
+    private static async Task<TResult?> TryEngineAsync<TResult>(
+        Func<Task<TResult>> run,
         string engineName,
         string root,
         List<string> notes,
@@ -504,7 +573,7 @@ public sealed class DriveUsageService
             var message = ex is OperationCanceledException ? "timed out" : ex.Message;
             AppLog.Error($"Drive {root}: {engineName} failed ({message}); trying the next engine.", ex);
             notes.Add($"{engineName} failed: {message}.");
-            return null;
+            return default;
         }
     }
 

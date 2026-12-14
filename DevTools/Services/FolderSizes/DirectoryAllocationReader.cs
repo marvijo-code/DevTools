@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using DevTools.Services.BiggestFiles;
 using DevTools.Services.BiggestFiles.Ntfs;
 using Microsoft.Win32.SafeHandles;
 
@@ -7,7 +8,8 @@ namespace DevTools.Services.FolderSizes;
 
 /// <summary>Reads directory entries and optionally measures allocation, including NTFS named data streams.</summary>
 internal sealed class DirectoryAllocationReader(DirectoryAllocationIndex? identities, uint allocationUnitBytes,
-    int streamWorkers = 1, bool prioritize = false, bool measureAllocation = true)
+    int streamWorkers = 1, bool prioritize = false, bool measureAllocation = true,
+    TopNAccumulator<FileSizeHit>? biggestFiles = null, bool probeNamedStreams = true)
 {
     // The variable-length UTF-16 name follows the fixed fields in each information class.
     private const int FullEntryHeaderBytes = 68;
@@ -35,8 +37,9 @@ internal sealed class DirectoryAllocationReader(DirectoryAllocationIndex? identi
     private const uint OpenReparsePoint = 0x00200000;
     private const uint BackupSemantics = 0x02000000;
     private readonly DirectoryAllocationIndex? _identities = measureAllocation ? identities : null;
+    private readonly bool _probeNamedStreams = measureAllocation && probeNamedStreams;
     private readonly byte[] _buffer = GC.AllocateUninitializedArray<byte>(measureAllocation ? 64 * 1024 : 16 * 1024);
-    private readonly ulong[] _fileIds = measureAllocation && identities is not null
+    private readonly ulong[] _fileIds = measureAllocation && probeNamedStreams && identities is not null
         ? GC.AllocateUninitializedArray<ulong>(StreamBatchSize)
         : [];
     private byte[] _streamBuffer = measureAllocation ? GC.AllocateUninitializedArray<byte>(1024) : [];
@@ -94,7 +97,7 @@ internal sealed class DirectoryAllocationReader(DirectoryAllocationIndex? identi
                     isMetadataDirectory)
                 {
                     allocatedBytes = directoryBytes;
-                    if (_identities is not null)
+                    if (_identities is not null && _probeNamedStreams)
                     {
                         allocatedBytes += ReadNamedStreamAllocation(metadata, ref incompleteAllocation);
                     }
@@ -119,7 +122,7 @@ internal sealed class DirectoryAllocationReader(DirectoryAllocationIndex? identi
                 incompleteAllocation = true;
             }
 
-            if (_identities is not null)
+            if (_identities is not null && _probeNamedStreams)
             {
                 allocatedBytes += ReadNamedStreamAllocation(handle, ref incompleteAllocation);
             }
@@ -175,23 +178,42 @@ internal sealed class DirectoryAllocationReader(DirectoryAllocationIndex? identi
                 }
                 else if (_identities is null)
                 {
-                    logicalBytes += Math.Max(0, BinaryPrimitives.ReadInt64LittleEndian(remaining[40..]));
+                    var fileLogical = Math.Max(0, BinaryPrimitives.ReadInt64LittleEndian(remaining[40..]));
+                    var fileAlloc = Math.Max(0, BinaryPrimitives.ReadInt64LittleEndian(remaining[48..]));
+                    logicalBytes += fileLogical;
                     if (measureAllocation)
                     {
-                        allocatedBytes += Math.Max(0, BinaryPrimitives.ReadInt64LittleEndian(remaining[48..]));
+                        allocatedBytes += fileAlloc;
+                    }
+                    if (biggestFiles is not null && fileLogical > biggestFiles.Threshold)
+                    {
+                        RecordBiggestFile(biggestFiles, path, remaining, entryHeaderBytes, nameBytes, fileLogical, fileAlloc);
                     }
                     files++;
                 }
                 else
                 {
-                    logicalBytes += Math.Max(0, BinaryPrimitives.ReadInt64LittleEndian(remaining[40..]));
+                    var fileLogical = Math.Max(0, BinaryPrimitives.ReadInt64LittleEndian(remaining[40..]));
+                    var fileAllocRaw = BinaryPrimitives.ReadInt64LittleEndian(remaining[48..]);
+                    logicalBytes += fileLogical;
                     var low = BinaryPrimitives.ReadUInt64LittleEndian(remaining[72..]);
                     var high = BinaryPrimitives.ReadUInt64LittleEndian(remaining[80..]);
                     var claim = high == 0 ? _identities.Claim(low) : _identities.Claim(new UInt128(high, low));
                     if (claim == DirectoryAllocationIndex.ClaimResult.New)
                     {
-                        allocatedBytes += PhysicalAllocation(BinaryPrimitives.ReadInt64LittleEndian(remaining[48..]));
-                        if (high == 0)
+                        var physicalAlloc = PhysicalAllocation(fileAllocRaw);
+                        allocatedBytes += physicalAlloc;
+                        if (biggestFiles is not null && fileLogical > biggestFiles.Threshold)
+                        {
+                            RecordBiggestFile(biggestFiles, path, remaining, entryHeaderBytes, nameBytes, fileLogical,
+                                physicalAlloc > 0 ? physicalAlloc : Math.Max(0, fileAllocRaw));
+                        }
+                        if (!_probeNamedStreams)
+                        {
+                            // Full-volume fallback skips per-file OpenFileById named-stream probes (millions of syscalls);
+                            // default-stream cluster allocation is already captured from FileIdExtdDirectoryInfo.
+                        }
+                        else if (high == 0)
                         {
                             _fileIds[streamFileCount++] = low;
                             if (streamFileCount == _fileIds.Length)
@@ -215,8 +237,11 @@ internal sealed class DirectoryAllocationReader(DirectoryAllocationIndex? identi
                     }
                     else if (claim == DirectoryAllocationIndex.ClaimResult.Unavailable)
                     {
-                        var defaultStreamBytes = BinaryPrimitives.ReadInt64LittleEndian(remaining[48..]);
-                        allocatedBytes += ReadUnindexedFileAllocation(handle, low, high, defaultStreamBytes, cancellationToken,
+                        if (biggestFiles is not null && fileLogical > biggestFiles.Threshold)
+                        {
+                            RecordBiggestFile(biggestFiles, path, remaining, entryHeaderBytes, nameBytes, fileLogical, Math.Max(0, fileAllocRaw));
+                        }
+                        allocatedBytes += ReadUnindexedFileAllocation(handle, low, high, fileAllocRaw, cancellationToken,
                             ref incompleteAllocation);
                     }
 
@@ -231,20 +256,56 @@ internal sealed class DirectoryAllocationReader(DirectoryAllocationIndex? identi
                 remaining = remaining[nextOffset..];
             }
 
-            var tail = _fileIds.AsSpan(0, streamFileCount);
-            if (!sharedFullBatch && scheduleStreams is not null && tail.Length >= 2 * MinimumSharedStreamBatchSize)
+            if (streamFileCount > 0)
             {
-                // Leave a slice for the worker reading the directory and share the rest when the queue has room.
-                var sliceSize = Math.Max(MinimumSharedStreamBatchSize, (tail.Length + streamWorkers - 1) / streamWorkers);
-                while (tail.Length - sliceSize >= MinimumSharedStreamBatchSize &&
-                    scheduleStreams(node, handle, tail[..sliceSize]))
+                var tail = _fileIds.AsSpan(0, streamFileCount);
+                if (!sharedFullBatch && scheduleStreams is not null && tail.Length >= 2 * MinimumSharedStreamBatchSize)
                 {
-                    tail = tail[sliceSize..];
+                    // Leave a slice for the worker reading the directory and share the rest when the queue has room.
+                    var sliceSize = Math.Max(MinimumSharedStreamBatchSize, (tail.Length + streamWorkers - 1) / streamWorkers);
+                    while (tail.Length - sliceSize >= MinimumSharedStreamBatchSize &&
+                        scheduleStreams(node, handle, tail[..sliceSize]))
+                    {
+                        tail = tail[sliceSize..];
+                    }
                 }
-            }
 
-            allocatedBytes += ReadFileStreams(handle, tail, cancellationToken, ref incompleteAllocation);
+                allocatedBytes += ReadFileStreams(handle, tail, cancellationToken, ref incompleteAllocation);
+            }
         }
+    }
+
+    private static void RecordBiggestFile(
+        TopNAccumulator<FileSizeHit> biggestFiles,
+        string directoryPath,
+        ReadOnlySpan<byte> entrySpan,
+        int entryHeaderBytes,
+        int nameBytes,
+        long logicalBytes,
+        long allocatedBytes)
+    {
+        var nameChars = MemoryMarshal.Cast<byte, char>(entrySpan.Slice(entryHeaderBytes, nameBytes));
+        if (nameChars.IsEmpty)
+        {
+            return;
+        }
+
+        DateTimeOffset? modifiedUtc = null;
+        var lastWriteFileTime = BinaryPrimitives.ReadInt64LittleEndian(entrySpan[24..]);
+        if (lastWriteFileTime > 0)
+        {
+            try
+            {
+                modifiedUtc = DateTimeOffset.FromFileTime(lastWriteFileTime).ToUniversalTime();
+            }
+            catch
+            {
+                // Ignore invalid file times from damaged directory metadata.
+            }
+        }
+
+        var fullPath = Path.Combine(directoryPath, new string(nameChars));
+        biggestFiles.TryAdd(logicalBytes, new FileSizeHit(fullPath, logicalBytes, allocatedBytes > 0 ? allocatedBytes : logicalBytes, modifiedUtc));
     }
 
     private long ReadReparseDirectoryAllocation(DirectoryAllocationIndex index,
@@ -273,7 +334,7 @@ internal sealed class DirectoryAllocationReader(DirectoryAllocationIndex? identi
         }
 
         incompleteAllocation |= !TryReadOwnDirectoryAllocation(directory, out var directoryBytes, out var isDirectory) || !isDirectory;
-        return directoryBytes + ReadNamedStreamAllocation(directory, ref incompleteAllocation);
+        return directoryBytes + (_probeNamedStreams ? ReadNamedStreamAllocation(directory, ref incompleteAllocation) : 0);
     }
 
     // Used when the filesystem has no hard links or named streams and directory batches are unavailable.
@@ -348,7 +409,7 @@ internal sealed class DirectoryAllocationReader(DirectoryAllocationIndex? identi
         }
 
         // Use the same directory-reported allocation as the indexed path. The handle only verifies the link count here.
-        return PhysicalAllocation(defaultStreamBytes) + ReadNamedStreamAllocation(file, ref incompleteAllocation);
+        return PhysicalAllocation(defaultStreamBytes) + (_probeNamedStreams ? ReadNamedStreamAllocation(file, ref incompleteAllocation) : 0);
     }
 
     internal long ReadFileStreams(SafeFileHandle hint, ReadOnlySpan<ulong> fileIds, CancellationToken cancellationToken, ref bool incompleteAllocation)
@@ -502,7 +563,9 @@ internal sealed class DirectoryAllocationIndex
     public static DirectoryAllocationIndex? Create(string root, ScanResources resources, bool fullVolume, int volumeShare = 1)
     {
         // Share the identity-index budget across volume walks that can run together.
-        var budget = resources.MemoryHeadroom.GetValueOrDefault() / 8 / volumeShare;
+        // Prefer commit headroom when available so low Windows Standby physical RAM does not collapse the index.
+        var headroom = resources.CommitHeadroom ?? resources.MemoryHeadroom;
+        var budget = headroom.GetValueOrDefault() / 8 / volumeShare;
         if (budget / 48 < ShardCount)
         {
             return null;

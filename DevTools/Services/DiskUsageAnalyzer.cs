@@ -96,6 +96,7 @@ public sealed class DiskUsageAnalyzer
         }
 
         var results = new Dictionary<string, DriveScanResult>(StringComparer.OrdinalIgnoreCase);
+        var biggestFilesByDrive = new Dictionary<string, IReadOnlyList<FileSizeHit>>(StringComparer.OrdinalIgnoreCase);
         var currentStatus = $"Found {drives.Count} local volume(s). Scanning folders...";
         var currentAnalysis = "Sizing folders. Results appear per drive as soon as each drive is done.";
         var progressLock = new object();
@@ -140,11 +141,23 @@ public sealed class DiskUsageAnalyzer
             var drive = drives[sectionIndex];
             var title = LargestFoldersTitleFor(drive.FriendlyLabel);
             var lastStatus = DateTime.MinValue;
+            var hadBiggestFiles = false;
             var completedTopFolders = new Dictionary<string, CompletedFolderSize>(StringComparer.OrdinalIgnoreCase);
             var driveProgress = new InlineProgress<FolderScanProgress>(update =>
             {
                 lock (progressLock)
                 {
+                    var gotFirstBiggestFiles = false;
+                    if (update.BiggestFilesSoFar is { Count: > 0 } biggestSoFar)
+                    {
+                        biggestFilesByDrive[drive.RootPath] = biggestSoFar;
+                        if (!hadBiggestFiles)
+                        {
+                            hadBiggestFiles = true;
+                            gotFirstBiggestFiles = true;
+                        }
+                    }
+
                     if (update.CompletedFolders.Count > 0)
                     {
                         foreach (var completed in update.CompletedFolders)
@@ -155,6 +168,7 @@ public sealed class DiskUsageAnalyzer
 
                     var now = DateTime.UtcNow;
                     if ((now - lastStatus).TotalMilliseconds < 400 &&
+                        !gotFirstBiggestFiles &&
                         update.CompletedFolders.Count == 0 && update.LiveSubfolders.Count == 0)
                     {
                         return;
@@ -165,11 +179,13 @@ public sealed class DiskUsageAnalyzer
                     var partialEntries = BuildPartialFolderEntries(completedTopFolders.Values);
                     sections[sectionIndex] = CreatePendingSection(title, $"{update.EngineName}: {update.Message}{elapsed}", partialEntries);
                     currentStatus = $"Volume {sectionIndex + 1} of {drives.Count} ({drive.FriendlyLabel}): {update.Message}";
+                    var mergedBiggest = biggestFilesByDrive.Count > 0 ? MergeBiggestFiles(biggestFilesByDrive.Values) : null;
                     progress?.Report(new DiskUsageProgress(headline, currentStatus, currentAnalysis, sections.ToList(), false)
                     {
                         CompletedFolders = update.CompletedFolders,
                         LiveSubfolders = update.LiveSubfolders,
-                        LiveWalk = update.LiveWalk
+                        LiveWalk = update.LiveWalk,
+                        BiggestFilesSoFar = mergedBiggest
                     });
                 }
             });
@@ -236,6 +252,11 @@ public sealed class DiskUsageAnalyzer
                 lock (progressLock)
                 {
                     results[drive.RootPath] = result;
+                    if (result.BiggestFiles.Count > 0)
+                    {
+                        biggestFilesByDrive[drive.RootPath] = result.BiggestFiles;
+                    }
+
                     currentDrives = drives
                         .Select(item => results.TryGetValue(item.RootPath, out var completed) ? completed.Drive : item)
                         .ToArray();
@@ -252,10 +273,12 @@ public sealed class DiskUsageAnalyzer
                     sections[^1] = BuildDriveSummarySection(currentDrives, results, diskCapacities, volumeExtentsByRoot);
                     currentAnalysis = BuildAnalysis(results.Values);
                     currentStatus = $"Sized {results.Count} of {drives.Count} volume(s).";
+                    var mergedBiggest = biggestFilesByDrive.Count > 0 ? MergeBiggestFiles(biggestFilesByDrive.Values) : null;
                     progress?.Report(new DiskUsageProgress(headline, currentStatus, currentAnalysis, sections.ToList(), false)
                     {
                         BrowseRoots = browseRoots,
-                        CompletedRoot = drive.RootPath
+                        CompletedRoot = drive.RootPath,
+                        BiggestFilesSoFar = mergedBiggest
                     });
                 }
             }
@@ -284,8 +307,16 @@ public sealed class DiskUsageAnalyzer
         }
 
         var analysis = BuildAnalysis(results.Values);
-        progress?.Report(new DiskUsageProgress(headline, $"Last disk refresh: {capturedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}", analysis, sections.ToList(), true));
-        return new DiskUsageSnapshot(capturedAt, headline, analysis, sections) { BrowseRoots = browseRoots };
+        var finalBiggestFiles = biggestFilesByDrive.Count > 0 ? MergeBiggestFiles(biggestFilesByDrive.Values) : [];
+        progress?.Report(new DiskUsageProgress(headline, $"Last disk refresh: {capturedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}", analysis, sections.ToList(), true)
+        {
+            BiggestFilesSoFar = finalBiggestFiles
+        });
+        return new DiskUsageSnapshot(capturedAt, headline, analysis, sections)
+        {
+            BrowseRoots = browseRoots,
+            BiggestFiles = finalBiggestFiles
+        };
     }
 
     internal long ReplaceVolumeInventory(IReadOnlyList<DriveDescriptor> drives, VolumeMountAlias[] mountAliases)
@@ -584,6 +615,25 @@ public sealed class DiskUsageAnalyzer
         }
 
         return root;
+    }
+
+    internal IReadOnlyList<DriveDescriptor> GetCurrentDrives(bool includeHiddenSystem)
+    {
+        lock (_treesLock)
+        {
+            var systemRoot = FolderTree.NormalizeRoot(Environment.SystemDirectory);
+            var filtered = _drivesByRoot.Values
+                .Where(drive => includeHiddenSystem || !drive.IsHiddenSystemPartition)
+                .OrderByDescending(drive => string.Equals(drive.RootPath, systemRoot, StringComparison.OrdinalIgnoreCase))
+                .ThenBy(drive => drive.DisplayRoot, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (filtered.Count == 0 && _drivesByRoot.Count > 0)
+            {
+                filtered.AddRange(_drivesByRoot.Values.OrderBy(drive => drive.DisplayRoot, StringComparer.OrdinalIgnoreCase));
+            }
+
+            return filtered;
+        }
     }
 
     internal bool IsHiddenSystemVolume(string root)
@@ -1464,6 +1514,27 @@ public sealed class DiskUsageAnalyzer
         return entries;
     }
 
+    internal static IReadOnlyList<FileSizeHit> MergeBiggestFiles(IEnumerable<IReadOnlyList<FileSizeHit>> lists, int limit = 100)
+    {
+        var byPath = new Dictionary<string, FileSizeHit>(StringComparer.OrdinalIgnoreCase);
+        foreach (var list in lists)
+        {
+            foreach (var hit in list)
+            {
+                if (!byPath.TryGetValue(hit.FullPath, out var existing) || hit.SizeBytes > existing.SizeBytes)
+                {
+                    byPath[hit.FullPath] = hit;
+                }
+            }
+        }
+
+        return byPath.Values
+            .OrderByDescending(static hit => hit.SizeBytes)
+            .ThenBy(static hit => hit.FullPath, StringComparer.OrdinalIgnoreCase)
+            .Take(limit)
+            .ToArray();
+    }
+
     private static string FormatBytes(long bytes) => ByteFormatter.Format(bytes);
 
     /// <summary>Progress that calls straight through (no synchronization context capture).</summary>
@@ -1476,12 +1547,14 @@ public sealed class DiskUsageAnalyzer
 public sealed record DiskUsageSnapshot(DateTimeOffset CapturedAt, string Headline, string Analysis, IReadOnlyList<DiskUsageSection> Sections)
 {
     public IReadOnlyList<string> BrowseRoots { get; init; } = [];
+    public IReadOnlyList<FileSizeHit> BiggestFiles { get; init; } = [];
 }
 
 public sealed record DiskUsageProgress(string Headline, string StatusText, string Analysis, IReadOnlyList<DiskUsageSection> Sections, bool IsCompleted)
 {
     public IReadOnlyList<string>? BrowseRoots { get; init; }
     public string? CompletedRoot { get; init; }
+    public IReadOnlyList<FileSizeHit>? BiggestFilesSoFar { get; init; }
     internal string? LogicalRoot { get; init; }
     internal IReadOnlyList<CompletedFolderSize> CompletedFolders { get; init; } = [];
     internal IReadOnlyList<LiveFolderSize> LiveSubfolders { get; init; } = [];

@@ -4,24 +4,44 @@ using DevTools.Infrastructure;
 namespace DevTools.Services.DiskCleanup;
 
 /// <summary>
-/// Runs the reviewed laptop cleanup at C:\dev\ai-tools\scripts\free-up-disk-space.ps1.
-/// The PowerShell script is the single implementation; the app only previews and executes it,
-/// so the Storage button and the daily scheduled task can never drift apart.
+/// Runs an optional user-configured PowerShell cleanup script referenced by
+/// <see cref="CleanupScriptEnvironmentVariable"/>. The script is previewed in dry-run mode
+/// before execution, and the UI stays hidden when no script is configured.
 /// </summary>
 public sealed class DiskCleanupService
 {
-    public static readonly string DefaultScriptPath =
-        Path.Combine(@"C:\dev\ai-tools\scripts", "free-up-disk-space.ps1");
+    public const string CleanupScriptEnvironmentVariable = "DEVTOOLS_CLEANUP_SCRIPT";
+    public const string CleanupArgsEnvironmentVariable = "DEVTOOLS_CLEANUP_ARGS";
 
-    private static readonly string[] LaneSwitches = ["-Caches", "-BuildArtifacts", "-PublishedVideos", "-GitDebris"];
+    private static readonly string[] DefaultLaneSwitches = ["-Caches", "-BuildArtifacts", "-GitDebris"];
 
     private readonly string? _powerShellPath;
     private readonly string? _scriptPath;
+    private readonly string[] _laneSwitches;
 
     public DiskCleanupService(string? powerShellPath = null, string? scriptPath = null)
     {
         _powerShellPath = powerShellPath ?? ResolvePowerShellPath();
-        _scriptPath = scriptPath ?? DefaultScriptPath;
+        _scriptPath = scriptPath ?? ResolveConfiguredScriptPath();
+        _laneSwitches = ResolveLaneSwitches();
+    }
+
+    public static string? ResolveConfiguredScriptPath()
+    {
+        var configured = Environment.GetEnvironmentVariable(CleanupScriptEnvironmentVariable);
+        return string.IsNullOrWhiteSpace(configured) ? null : configured.Trim();
+    }
+
+    private static string[] ResolveLaneSwitches()
+    {
+        var configuredArgs = Environment.GetEnvironmentVariable(CleanupArgsEnvironmentVariable);
+        if (string.IsNullOrWhiteSpace(configuredArgs))
+        {
+            return DefaultLaneSwitches;
+        }
+
+        var parts = configuredArgs.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return parts.Length > 0 ? parts : DefaultLaneSwitches;
     }
 
     /// <summary>Finds PowerShell 7, which the cleanup script needs for its ternary syntax.</summary>
@@ -69,7 +89,7 @@ public sealed class DiskCleanupService
 
     public string? ScriptPath => _scriptPath;
 
-    public bool IsAvailable => _powerShellPath is not null && File.Exists(_scriptPath);
+    public bool IsAvailable => _powerShellPath is not null && !string.IsNullOrWhiteSpace(_scriptPath) && File.Exists(_scriptPath);
 
     /// <summary>Explains why the button is disabled. Returns null when the cleanup can run.</summary>
     public string? GetUnavailableReason()
@@ -77,6 +97,11 @@ public sealed class DiskCleanupService
         if (_powerShellPath is null)
         {
             return "PowerShell 7 (pwsh.exe) was not found. Install it from https://aka.ms/powershell.";
+        }
+
+        if (string.IsNullOrWhiteSpace(_scriptPath))
+        {
+            return $"No cleanup script configured. Set {CleanupScriptEnvironmentVariable} to enable custom bulk cleanup.";
         }
 
         if (!File.Exists(_scriptPath))
@@ -117,7 +142,7 @@ public sealed class DiskCleanupService
         startInfo.ArgumentList.Add("Bypass");
         startInfo.ArgumentList.Add("-File");
         startInfo.ArgumentList.Add(_scriptPath!);
-        foreach (var laneSwitch in LaneSwitches)
+        foreach (var laneSwitch in _laneSwitches)
         {
             startInfo.ArgumentList.Add(laneSwitch);
         }

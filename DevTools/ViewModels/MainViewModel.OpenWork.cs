@@ -165,6 +165,8 @@ public sealed partial class MainViewModel
 
         RaisePropertyChanged(nameof(HasOpenWorkSnapshot));
         RaisePropertyChanged(nameof(OpenWorkBreakdownText));
+        RaisePropertyChanged(nameof(TopActionablePullRequestsPreview));
+        RaisePropertyChanged(nameof(HasTopActionablePullRequestsPreview));
         if (_activeTab == MainContentTab.OpenWork)
         {
             RaisePropertyChanged(nameof(ContextPaneSubtitle));

@@ -72,7 +72,17 @@ public sealed class MftFolderSizeScanner
         string driveRoot,
         IProgress<FolderSizeProgress>? progress,
         CancellationToken cancellationToken,
-        int volumeShare)
+        int volumeShare) =>
+        ScanTreeWithBiggestFilesAsync(driveRoot, progress, cancellationToken, volumeShare, biggestFilesCount: 0)
+            .ContinueWith(static task => task.GetAwaiter().GetResult().Tree,
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+    internal Task<(FolderTree Tree, IReadOnlyList<FileSizeHit> BiggestFiles)> ScanTreeWithBiggestFilesAsync(
+        string driveRoot,
+        IProgress<FolderSizeProgress>? progress,
+        CancellationToken cancellationToken,
+        int volumeShare,
+        int biggestFilesCount = 100)
     {
         return Task.Run(async () =>
         {
@@ -81,12 +91,19 @@ public sealed class MftFolderSizeScanner
             using var scan = await MftTableLoader.EnterScanAsync(cancellationToken).ConfigureAwait(false);
             var table = await MftTableLoader.LoadAsync(
                 root,
-                (parsed, total, elapsed) => progress?.Report(new FolderSizeProgress(
-                    "Reading MFT", parsed, total, elapsed, Array.Empty<FolderSizeHit>(), IsCompleted: false)),
+                reportProgress: null,
                 stopwatch,
                 cancellationToken,
-                keepFileNames: false, volumeShare: volumeShare).ConfigureAwait(false);
-            return BuildTree(table, root, EngineName, stopwatch, cancellationToken);
+                keepFileNames: false,
+                volumeShare: volumeShare,
+                trackBiggestFilesCount: biggestFilesCount,
+                reportProgressWithBiggest: (parsed, total, elapsed, biggest) => progress?.Report(new FolderSizeProgress(
+                    "Reading MFT", parsed, total, elapsed, Array.Empty<FolderSizeHit>(), IsCompleted: false)
+                {
+                    BiggestFilesSoFar = biggest
+                })).ConfigureAwait(false);
+            var tree = BuildTree(table, root, EngineName, stopwatch, cancellationToken);
+            return (tree, table.LiveBiggestFiles ?? Array.Empty<FileSizeHit>());
         }, cancellationToken);
     }
 

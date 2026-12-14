@@ -10,6 +10,497 @@ namespace DevTools.Services.BiggestFiles.Ntfs;
 
 internal readonly record struct MftRankedFileDetails(string Name, long AllocatedBytes, long LastWriteFileTime);
 
+internal readonly record struct LiveMftFileCandidate(
+    int RecordIndex,
+    uint ParentRecord,
+    string Name,
+    long RealSize,
+    long AllocatedBytes,
+    long LastWriteFileTime);
+
+/// <summary>
+/// Thread-safe lock-free-prechecked tracker that captures the largest files seen while MFT blocks
+/// are being parsed in parallel. Mid-scan snapshots resolve any already-parsed ancestor folders
+/// (falling back to <c>...\name</c> when an ancestor record has not been read yet), and the final
+/// snapshot resolves exact validated paths once all MFT records are loaded.
+/// </summary>
+internal sealed class LiveMftBiggestFilesTracker
+{
+    private readonly TopNAccumulator<LiveMftFileCandidate> _top;
+    private readonly int _capacity;
+
+    public LiveMftBiggestFilesTracker(int capacity)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(capacity, 1);
+        _capacity = capacity;
+        // Over-provision slightly so orphaned or extension-updated records do not reduce final top count.
+        _top = new TopNAccumulator<LiveMftFileCandidate>(Math.Min(capacity + 32, Math.Max(capacity * 2, capacity + 16)));
+    }
+
+    public long Threshold => _top.Threshold;
+
+    public void Consider(
+        int recordIndex,
+        uint parentRecord,
+        ReadOnlySpan<byte> nameUtf16Bytes,
+        long realSize,
+        long allocatedBytes,
+        long lastWriteFileTime)
+    {
+        if (realSize <= 0 || realSize <= _top.Threshold || nameUtf16Bytes.IsEmpty)
+        {
+            return;
+        }
+
+        var name = Encoding.Unicode.GetString(nameUtf16Bytes);
+        if (string.IsNullOrEmpty(name))
+        {
+            return;
+        }
+
+        _top.TryAdd(realSize, new LiveMftFileCandidate(recordIndex, parentRecord, name, realSize, allocatedBytes, lastWriteFileTime));
+    }
+
+    public void ConsiderResolved(
+        int recordIndex,
+        uint parentRecord,
+        string? name,
+        long realSize,
+        long allocatedBytes,
+        long lastWriteFileTime)
+    {
+        if (realSize <= 0 || realSize <= _top.Threshold || string.IsNullOrEmpty(name))
+        {
+            return;
+        }
+
+        _top.TryAdd(realSize, new LiveMftFileCandidate(recordIndex, parentRecord, name, realSize, allocatedBytes, lastWriteFileTime));
+    }
+
+    public IReadOnlyList<FileSizeHit> BuildSnapshot(
+        string volumeRoot,
+        uint[] parent,
+        byte[] flags,
+        string?[] names,
+        bool isFinal)
+    {
+        var items = _top.Snapshot();
+        if (items.Count == 0)
+        {
+            return Array.Empty<FileSizeHit>();
+        }
+
+        var seenRecords = new HashSet<int>(items.Count);
+        var hits = new List<FileSizeHit>(Math.Min(items.Count, _capacity));
+        var segments = new List<string>(16);
+
+        foreach (var (size, candidate) in items)
+        {
+            if (hits.Count >= _capacity)
+            {
+                break;
+            }
+
+            if (!seenRecords.Add(candidate.RecordIndex))
+            {
+                continue;
+            }
+
+            if (isFinal)
+            {
+                if ((uint)candidate.RecordIndex >= (uint)flags.Length)
+                {
+                    continue;
+                }
+
+                const byte namedFile = MftRecordTable.FlagInUse | MftRecordTable.FlagHasName;
+                if ((flags[candidate.RecordIndex] & (namedFile | MftRecordTable.FlagDirectory | MftRecordTable.FlagExtension)) != namedFile ||
+                    parent[candidate.RecordIndex] == MftRecordTable.InvalidParentRecord)
+                {
+                    continue;
+                }
+            }
+
+            var startParent = isFinal && (uint)candidate.RecordIndex < (uint)parent.Length
+                ? parent[candidate.RecordIndex]
+                : candidate.ParentRecord;
+
+            var fullPath = ResolvePath(volumeRoot, startParent, candidate.Name, parent, flags, names, isFinal, segments);
+            if (fullPath is null)
+            {
+                continue;
+            }
+
+            var allocated = candidate.AllocatedBytes > 0 ? candidate.AllocatedBytes : size;
+            hits.Add(new FileSizeHit(fullPath, size, allocated, ToModified(candidate.LastWriteFileTime)));
+        }
+
+        return hits;
+    }
+
+    /// <summary>
+    /// Builds the exact final top-N largest files from the completed MFT arrays, including
+    /// fragmented files whose unnamed <c>$DATA</c> size came from an extension record (such as
+    /// <c>pagefile.sys</c>, <c>hiberfil.sys</c>, or large virtual disks).
+    /// </summary>
+    public IReadOnlyList<FileSizeHit> BuildFinalRankedSnapshot(
+        string volumeRoot,
+        int recordCount,
+        uint[] parent,
+        byte[] flags,
+        long[] realSize,
+        long[] allocSize,
+        long[] lastWrite,
+        string?[] names,
+        MftRecordAllocations? recordAllocation,
+        Func<int[], Dictionary<int, MftRankedFileDetails>>? loadDeferredDetails,
+        CancellationToken cancellationToken)
+    {
+        var candidateLimit = Math.Min(_capacity + 32, Math.Max(_capacity * 2, _capacity + 16));
+        var top = new PriorityQueue<int, long>(candidateLimit);
+        var threshold = 0L;
+        const byte namedFile = MftRecordTable.FlagInUse | MftRecordTable.FlagHasName;
+        const byte namedFileMask = namedFile | MftRecordTable.FlagDirectory | MftRecordTable.FlagExtension;
+
+        for (var index = (int)MftRecordTable.FirstUserRecordNumber; index < recordCount; index++)
+        {
+            if ((index & 4095) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            if ((flags[index] & namedFileMask) != namedFile ||
+                parent[index] == MftRecordTable.InvalidParentRecord)
+            {
+                continue;
+            }
+
+            var size = realSize[index];
+            if (size <= threshold)
+            {
+                continue;
+            }
+
+            if (top.Count < candidateLimit)
+            {
+                top.Enqueue(index, size);
+                if (top.Count == candidateLimit && top.TryPeek(out _, out var min))
+                {
+                    threshold = min;
+                }
+            }
+            else
+            {
+                top.EnqueueDequeue(index, size);
+                if (top.TryPeek(out _, out var min))
+                {
+                    threshold = min;
+                }
+            }
+        }
+
+        if (top.Count == 0)
+        {
+            return Array.Empty<FileSizeHit>();
+        }
+
+        var ranked = new List<(int Record, long Size)>(top.Count);
+        foreach (var (record, size) in top.UnorderedItems)
+        {
+            ranked.Add((record, size));
+        }
+
+        ranked.Sort(static (a, b) =>
+        {
+            var cmp = b.Size.CompareTo(a.Size);
+            return cmp != 0 ? cmp : a.Record.CompareTo(b.Record);
+        });
+
+        // Pre-validate root-reachable directory chains before reading deferred file details from disk.
+        var segments = new List<string>(16);
+        var validWinners = new List<(int Record, long Size, string DirectoryPath)>(Math.Min(ranked.Count, _capacity));
+        foreach (var (record, size) in ranked)
+        {
+            if (validWinners.Count >= _capacity)
+            {
+                break;
+            }
+
+            var dirPath = ResolveDirectoryPath(volumeRoot, parent[record], parent, flags, names, segments);
+            if (dirPath is null)
+            {
+                continue;
+            }
+
+            validWinners.Add((record, size, dirPath));
+        }
+
+        if (validWinners.Count == 0)
+        {
+            return Array.Empty<FileSizeHit>();
+        }
+
+        Dictionary<int, MftRankedFileDetails>? deferred = null;
+        if (loadDeferredDetails is not null)
+        {
+            var recordsToRead = new int[validWinners.Count];
+            for (var i = 0; i < validWinners.Count; i++)
+            {
+                recordsToRead[i] = validWinners[i].Record;
+            }
+
+            Array.Sort(recordsToRead);
+            deferred = loadDeferredDetails(recordsToRead);
+        }
+
+        Dictionary<int, LiveMftFileCandidate>? liveByRecord = null;
+        var hits = new List<FileSizeHit>(validWinners.Count);
+        foreach (var (record, size, dirPath) in validWinners)
+        {
+            string? fileName = null;
+            long allocated = 0;
+            long lw = 0;
+
+            if (deferred is not null && deferred.TryGetValue(record, out var detail))
+            {
+                fileName = detail.Name;
+                allocated = detail.AllocatedBytes;
+                lw = detail.LastWriteFileTime;
+            }
+
+            if (string.IsNullOrEmpty(fileName))
+            {
+                fileName = names[record];
+                if (allocSize.Length != 0)
+                {
+                    allocated = allocSize[record];
+                }
+                else if (recordAllocation is not null)
+                {
+                    allocated = recordAllocation[record];
+                }
+
+                if (lastWrite.Length != 0)
+                {
+                    lw = lastWrite[record];
+                }
+            }
+
+            if (string.IsNullOrEmpty(fileName))
+            {
+                if (liveByRecord is null)
+                {
+                    liveByRecord = new Dictionary<int, LiveMftFileCandidate>();
+                    foreach (var (_, candidate) in _top.Snapshot())
+                    {
+                        liveByRecord.TryAdd(candidate.RecordIndex, candidate);
+                    }
+                }
+
+                if (liveByRecord.TryGetValue(record, out var fallback))
+                {
+                    fileName = fallback.Name;
+                    if (allocated <= 0)
+                    {
+                        allocated = fallback.AllocatedBytes;
+                    }
+
+                    if (lw <= 0)
+                    {
+                        lw = fallback.LastWriteFileTime;
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(fileName))
+            {
+                continue;
+            }
+
+            if (allocated <= 0)
+            {
+                allocated = recordAllocation is not null ? recordAllocation[record] : size;
+                if (allocated <= 0)
+                {
+                    allocated = size;
+                }
+            }
+
+            hits.Add(new FileSizeHit(Path.Combine(dirPath, fileName), size, allocated, ToModified(lw)));
+        }
+
+        return hits;
+    }
+
+    private static string? ResolveDirectoryPath(
+        string volumeRoot,
+        uint startParent,
+        uint[] parent,
+        byte[] flags,
+        string?[] names,
+        List<string> segments)
+    {
+        segments.Clear();
+        var current = startParent;
+        HashSet<uint>? visited = null;
+
+        for (var depth = 0; depth < 64; depth++)
+        {
+            if (current == MftRecordTable.RootRecordNumber)
+            {
+                if (segments.Count == 0)
+                {
+                    return volumeRoot;
+                }
+
+                var parts = new string[segments.Count + 1];
+                parts[0] = volumeRoot;
+                for (var i = 0; i < segments.Count; i++)
+                {
+                    parts[i + 1] = segments[segments.Count - 1 - i];
+                }
+
+                return Path.Combine(parts);
+            }
+
+            if (current == MftRecordTable.InvalidParentRecord || current >= (uint)parent.Length)
+            {
+                return null;
+            }
+
+            if (depth >= 8)
+            {
+                visited ??= [];
+                if (!visited.Add(current))
+                {
+                    return null;
+                }
+            }
+
+            if ((flags[current] & MftRecordTable.FlagInUse) == 0)
+            {
+                return null;
+            }
+
+            var dirName = names[current];
+            if (string.IsNullOrEmpty(dirName))
+            {
+                return null;
+            }
+
+            segments.Add(dirName);
+            var next = parent[current];
+            if (next == current)
+            {
+                return null;
+            }
+
+            current = next;
+        }
+
+        return null;
+    }
+
+    private static string? ResolvePath(
+        string volumeRoot,
+        uint startParent,
+        string fileName,
+        uint[] parent,
+        byte[] flags,
+        string?[] names,
+        bool isFinal,
+        List<string> segments)
+    {
+        segments.Clear();
+        var current = startParent;
+        var reachedRoot = false;
+        HashSet<uint>? visited = null;
+
+        for (var depth = 0; depth < 64; depth++)
+        {
+            if (current == MftRecordTable.RootRecordNumber)
+            {
+                reachedRoot = true;
+                break;
+            }
+
+            if (current == MftRecordTable.InvalidParentRecord || current >= (uint)parent.Length)
+            {
+                break;
+            }
+
+            if (depth >= 8)
+            {
+                visited ??= [];
+                if (!visited.Add(current))
+                {
+                    break;
+                }
+            }
+
+            var dirFlags = isFinal ? flags[current] : Volatile.Read(ref flags[current]);
+            if ((dirFlags & MftRecordTable.FlagInUse) == 0)
+            {
+                break;
+            }
+
+            var dirName = isFinal ? names[current] : Volatile.Read(ref names[current]);
+            if (string.IsNullOrEmpty(dirName))
+            {
+                break;
+            }
+
+            segments.Add(dirName);
+            var next = isFinal ? parent[current] : Volatile.Read(ref parent[current]);
+            if (next == current)
+            {
+                break;
+            }
+
+            current = next;
+        }
+
+        if (!reachedRoot && isFinal)
+        {
+            return null;
+        }
+
+        var partsCount = segments.Count + (reachedRoot ? 2 : 3);
+        var pathParts = new string[partsCount];
+        var idx = 0;
+        pathParts[idx++] = volumeRoot;
+        if (!reachedRoot)
+        {
+            pathParts[idx++] = "...";
+        }
+
+        for (var i = segments.Count - 1; i >= 0; i--)
+        {
+            pathParts[idx++] = segments[i];
+        }
+
+        pathParts[idx] = fileName;
+        return Path.Combine(pathParts);
+    }
+
+    private static DateTimeOffset? ToModified(long fileTime)
+    {
+        if (fileTime <= 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            return DateTimeOffset.FromFileTime(fileTime);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}
+
 /// <summary>
 /// In-memory snapshot of the NTFS Master File Table as parallel arrays indexed by MFT record
 /// number. Built once by <see cref="MftTableLoader"/> and shared by the biggest-files and
@@ -41,7 +532,8 @@ internal sealed class MftRecordTable
         string?[] names,
         MftRecordAllocations? recordAllocation = null,
         NtfsBitmapAllocation? bitmapAllocation = null,
-        Func<MftRecordTable, int[], CancellationToken, Dictionary<int, MftRankedFileDetails>>? loadFileDetails = null)
+        Func<MftRecordTable, int[], CancellationToken, Dictionary<int, MftRankedFileDetails>>? loadFileDetails = null,
+        IReadOnlyList<FileSizeHit>? liveBiggestFiles = null)
     {
         VolumeRoot = volumeRoot;
         RecordCount = recordCount;
@@ -54,6 +546,7 @@ internal sealed class MftRecordTable
         RecordAllocation = recordAllocation;
         BitmapAllocation = bitmapAllocation;
         _loadFileDetails = loadFileDetails;
+        LiveBiggestFiles = liveBiggestFiles;
     }
 
     public string VolumeRoot { get; }
@@ -73,6 +566,7 @@ internal sealed class MftRecordTable
     public string?[] Names { get; }
     public MftRecordAllocations? RecordAllocation { get; }
     public NtfsBitmapAllocation? BitmapAllocation { get; }
+    public IReadOnlyList<FileSizeHit>? LiveBiggestFiles { get; }
     private readonly Func<MftRecordTable, int[], CancellationToken, Dictionary<int, MftRankedFileDetails>>? _loadFileDetails;
 
     public Dictionary<int, MftRankedFileDetails>? LoadRankedFileDetails(IEnumerable<int> records, CancellationToken cancellationToken) =>
@@ -380,9 +874,11 @@ internal static class MftTableLoader
         Stopwatch stopwatch,
         CancellationToken cancellationToken,
         bool keepFileNames = true,
-        int volumeShare = 1) =>
+        int volumeShare = 1,
+        int trackBiggestFilesCount = 0,
+        Action<long, long, TimeSpan, IReadOnlyList<FileSizeHit>?>? reportProgressWithBiggest = null) =>
         UseVolumeAsync(scanRoot, reportProgress, stopwatch, cancellationToken, keepFileNames,
-            requestedLargestFiles: 0, static table => table, volumeShare);
+            requestedLargestFiles: 0, static table => table, volumeShare, trackBiggestFilesCount, reportProgressWithBiggest);
 
     internal static async Task<TResult> UseVolumeAsync<TResult>(
         string scanRoot,
@@ -391,7 +887,10 @@ internal static class MftTableLoader
         CancellationToken cancellationToken,
         bool keepFileNames,
         int requestedLargestFiles,
-        Func<MftRecordTable, TResult> consume, int volumeShare = 1)
+        Func<MftRecordTable, TResult> consume,
+        int volumeShare = 1,
+        int trackBiggestFilesCount = 0,
+        Action<long, long, TimeSpan, IReadOnlyList<FileSizeHit>?>? reportProgressWithBiggest = null)
     {
         var root = Path.GetFullPath(scanRoot);
         var pathRoot = Path.GetPathRoot(root);
@@ -410,7 +909,7 @@ internal static class MftTableLoader
             ScanResources.ReadSeekPenalty(volumeRoot) is false;
         var table = await LoadVolumeAsync(volume, volumeRoot, geometry, reportProgress, stopwatch, cancellationToken, keepFileNames,
             keepFileNames ? null : (start, output) => NativeMethods.ReadVolumeBitmap(volume, start, output), deferFileNames,
-            volumeShare)
+            volumeShare, trackBiggestFilesCount, reportProgressWithBiggest)
             .ConfigureAwait(false);
         return consume(table);
     }
@@ -425,7 +924,9 @@ internal static class MftTableLoader
         bool keepFileNames,
         NtfsVolumeBitmap.Query? bitmapQuery = null,
         bool deferFileNames = false,
-        int volumeShare = 1)
+        int volumeShare = 1,
+        int trackBiggestFilesCount = 0,
+        Action<long, long, TimeSpan, IReadOnlyList<FileSizeHit>?>? reportProgressWithBiggest = null)
     {
         var recordCount = GetRecordCount(geometry);
         var recordSize = (int)geometry.BytesPerFileRecordSegment;
@@ -452,7 +953,7 @@ internal static class MftTableLoader
         var eagerFileDetails = keepFileNames && !deferFileNames;
         var allocSize = eagerFileDetails ? new long[recordCount] : [];
         var lastWrite = eagerFileDetails ? new long[recordCount] : [];
-        var extensionFileAllocations = keepFileNames && deferFileNames ? new Dictionary<int, long>() : null;
+        var extensionFileAllocations = (keepFileNames && deferFileNames) || trackBiggestFilesCount > 0 ? new Dictionary<int, long>() : null;
         var recordAllocation = keepFileNames ? null : new MftRecordAllocations(recordCount, geometry.BytesPerCluster, geometry.TotalClusters);
         var observedBitmap = bitmapQuery is not null && recordAllocation is not null
             ? NtfsVolumeBitmap.TryCreate(geometry.TotalClusters, resources.MemoryHeadroom, bitmapQuery, cancellationToken,
@@ -463,10 +964,12 @@ internal static class MftTableLoader
         var names = new string?[recordCount];
 
 
+        var liveBiggest = trackBiggestFilesCount > 0 ? new LiveMftBiggestFilesTracker(trackBiggestFilesCount) : null;
+
         var lastReportTicks = Stopwatch.GetTimestamp();
         void OnParsed(int parsed)
         {
-            if (reportProgress is null)
+            if (reportProgress is null && reportProgressWithBiggest is null)
             {
                 return;
             }
@@ -479,15 +982,34 @@ internal static class MftTableLoader
                 return;
             }
 
-            reportProgress(parsed, recordCount, stopwatch.Elapsed);
+            reportProgress?.Invoke(parsed, recordCount, stopwatch.Elapsed);
+            if (reportProgressWithBiggest is not null)
+            {
+                var snapshot = liveBiggest?.BuildSnapshot(volumeRoot, parent, flags, names, isFinal: false);
+                reportProgressWithBiggest(parsed, recordCount, stopwatch.Elapsed, snapshot);
+            }
         }
 
         var referencedClusters = await ParseAllRecordsAsync(
             volume, geometry, extents, recordSize, recordCount, chunkBytes, parserCount, queueCapacity, carryBytes,
             parent, flags, realSize, allocSize, lastWrite, names, keepFileNames, deferFileNames, extensionFileAllocations,
             recordAllocation, referenceSequences,
-            observedBitmap, OnParsed,
+            observedBitmap, liveBiggest, OnParsed,
             cancellationToken).ConfigureAwait(false);
+
+        IReadOnlyList<FileSizeHit>? finalBiggest = null;
+        if (liveBiggest is not null)
+        {
+            Func<int[], Dictionary<int, MftRankedFileDetails>>? loadFinalDetails = !eagerFileDetails
+                ? records => TryLoadFinalBiggestDetails(
+                    parent, flags, names, records, extents, recordSize, clusterBytes,
+                    referenceSequences, extensionFileAllocations, recordAllocation,
+                    (offset, destination) => ReadExact(volume, destination, offset), cancellationToken)
+                : null;
+            finalBiggest = liveBiggest.BuildFinalRankedSnapshot(
+                volumeRoot, recordCount, parent, flags, realSize, allocSize, lastWrite, names,
+                recordAllocation, loadFinalDetails, cancellationToken);
+        }
 
         var bitmapAllocation = bitmapQuery is not null
             ? observedBitmap?.Reconcile(geometry.BytesPerCluster, bitmapQuery, cancellationToken)
@@ -502,14 +1024,15 @@ internal static class MftTableLoader
         }
 
         reportProgress?.Invoke(recordCount, recordCount, stopwatch.Elapsed);
+        reportProgressWithBiggest?.Invoke(recordCount, recordCount, stopwatch.Elapsed, finalBiggest);
 
         Func<MftRecordTable, int[], CancellationToken, Dictionary<int, MftRankedFileDetails>>? loadFileDetails =
-            extensionFileAllocations is not null
+            keepFileNames && deferFileNames && extensionFileAllocations is not null
                 ? (table, records, token) => LoadDeferredFileDetails(table, records, extents, recordSize, clusterBytes,
                     referenceSequences, extensionFileAllocations, (offset, destination) => ReadExact(volume, destination, offset), token)
                 : null;
         return new MftRecordTable(volumeRoot, recordCount, parent, flags, realSize, allocSize, lastWrite, names,
-            recordAllocation, bitmapAllocation, loadFileDetails);
+            recordAllocation, bitmapAllocation, loadFileDetails, finalBiggest);
     }
 
     internal static Dictionary<int, MftRankedFileDetails> LoadDeferredFileDetails(MftRecordTable table, int[] records,
@@ -587,6 +1110,130 @@ internal static class MftTableLoader
                     var name = extensionName ?? Encoding.Unicode.GetString(record.Slice(info.NameOffsetInRecord, info.NameLengthChars * 2));
                     var allocated = sizeFromExtension ? extensionBytes : info.DataAllocatedSize;
                     details.Add(index, new MftRankedFileDetails(name, allocated, info.LastWriteFileTime));
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
+            if (buffer is not null)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        return details;
+    }
+
+    /// <summary>
+    /// Best-effort variant of <see cref="LoadDeferredFileDetails"/> used by the folder-size scan to
+    /// resolve exact filenames, on-disk allocations, and timestamps for the final top-N largest files
+    /// (including extension-sized files like <c>pagefile.sys</c> / <c>hiberfil.sys</c>) without ever
+    /// failing the folder scan if an individual live file changed mid-scan.
+    /// </summary>
+    internal static Dictionary<int, MftRankedFileDetails> TryLoadFinalBiggestDetails(
+        uint[] parent,
+        byte[] flags,
+        string?[] names,
+        int[] records,
+        List<(long Lcn, long ClusterCount)> extents,
+        int recordSize,
+        int clusterBytes,
+        uint[] referenceSequences,
+        IReadOnlyDictionary<int, long>? extensionFileAllocations,
+        MftRecordAllocations? recordAllocation,
+        MftExtentMapReader.ReadAt readAt,
+        CancellationToken cancellationToken)
+    {
+        var details = new Dictionary<int, MftRankedFileDetails>(records.Length);
+        if (records.Length == 0)
+        {
+            return details;
+        }
+
+        long ClusterStart(long offset) => offset / clusterBytes * clusterBytes;
+        long ClusterEnd(long offset) => ((offset - 1) / clusterBytes + 1) * clusterBytes;
+
+        var mappedReader = new MftExtentMapReader.MappedReader(extents, clusterBytes);
+        var scratch = ArrayPool<byte>.Shared.Rent(clusterBytes);
+        byte[]? buffer = null;
+        try
+        {
+            for (var first = 0; first < records.Length;)
+            {
+                ScanGate.Wait(cancellationToken);
+                var firstRecordOffset = (long)records[first] * recordSize;
+                var batchStart = ClusterStart(firstRecordOffset);
+                var batchEnd = ClusterEnd(firstRecordOffset + recordSize);
+                var next = first + 1;
+                while (next < records.Length)
+                {
+                    var recordOffset = (long)records[next] * recordSize;
+                    var recordEnd = ClusterEnd(recordOffset + recordSize);
+                    if (ClusterStart(recordOffset) > batchEnd ||
+                        (recordEnd > batchEnd && recordEnd - batchStart > MaximumNameBatchBytes))
+                    {
+                        break;
+                    }
+
+                    batchEnd = recordEnd;
+                    next++;
+                }
+
+                var length = checked((int)(batchEnd - batchStart));
+                if (buffer is null || buffer.Length < length)
+                {
+                    var expanded = ArrayPool<byte>.Shared.Rent(length);
+                    if (buffer is not null)
+                    {
+                        ArrayPool<byte>.Shared.Return(buffer);
+                    }
+
+                    buffer = expanded;
+                }
+
+                var batch = buffer.AsSpan(0, length);
+                try
+                {
+                    mappedReader.Read(batchStart, batch, scratch, readAt, cancellationToken);
+                }
+                catch (IOException)
+                {
+                    first = next;
+                    continue;
+                }
+
+                for (; first < next; first++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var index = records[first];
+                    var record = batch.Slice((int)((long)index * recordSize - batchStart), recordSize);
+                    var info = new MftRecordInfo();
+                    var extensionName = names[index];
+                    if (!MftRecordParser.TryParseRecord(record, ref info, requireInUse: true, readLastWrite: true) ||
+                        info.IsDirectory || info.IsExtension ||
+                        (extensionName is null && (!info.HasName || info.ParentRecordNumber != parent[index])) ||
+                        (((uint)info.SequenceNumber << 16) | info.ParentRecordSequence) != referenceSequences[index])
+                    {
+                        continue;
+                    }
+
+                    var name = extensionName ?? Encoding.Unicode.GetString(record.Slice(info.NameOffsetInRecord, info.NameLengthChars * 2));
+                    long allocated = 0;
+                    if (extensionFileAllocations is not null && extensionFileAllocations.TryGetValue(index, out var extAlloc) && extAlloc > 0)
+                    {
+                        allocated = extAlloc;
+                    }
+                    else if (info.DataSizesValid && info.DataAllocatedSize > 0)
+                    {
+                        allocated = info.DataAllocatedSize;
+                    }
+                    else if (recordAllocation is not null)
+                    {
+                        allocated = recordAllocation[index];
+                    }
+
+                    details[index] = new MftRankedFileDetails(name, allocated, info.LastWriteFileTime);
                 }
             }
         }
@@ -720,6 +1367,7 @@ internal static class MftTableLoader
         MftRecordAllocations? recordAllocation,
         uint[] referenceSequences,
         NtfsVolumeBitmap? observedBitmap,
+        LiveMftBiggestFilesTracker? liveBiggest,
         Action<int> reportThrottled,
         CancellationToken cancellationToken)
     {
@@ -818,7 +1466,20 @@ internal static class MftTableLoader
                 var isDirectory = (flags[baseNumber] & MftRecordTable.FlagDirectory) != 0;
                 flags[baseNumber] |= MftRecordTable.FlagHasName;
                 parent[baseNumber] = parent[name.Record];
-                names[baseNumber] = keepFileNames || isDirectory ? names[name.Record] : null;
+                var recoveredName = names[name.Record];
+                names[baseNumber] = keepFileNames || isDirectory || (liveBiggest is not null && realSize[baseNumber] > 0) ? recoveredName : null;
+
+                if (liveBiggest is not null && !isDirectory && baseNumber >= MftRecordTable.FirstUserRecordNumber)
+                {
+                    var recoveredSize = realSize[baseNumber];
+                    if (recoveredSize > liveBiggest.Threshold)
+                    {
+                        var alloc = allocSize.Length != 0 ? allocSize[baseNumber]
+                            : recordAllocation is not null ? recordAllocation[baseNumber] : recoveredSize;
+                        var lw = lastWrite.Length != 0 ? lastWrite[baseNumber] : 0;
+                        liveBiggest.ConsiderResolved(baseNumber, parent[baseNumber], recoveredName, recoveredSize, alloc, lw);
+                    }
+                }
             }
         }
 
@@ -896,6 +1557,27 @@ internal static class MftTableLoader
                 if (info.HasName && ((keepFileNames && !deferFileNames) || info.IsDirectory || info.IsExtension))
                 {
                     names[globalIndex] = Encoding.Unicode.GetString(recordSpan.Slice(info.NameOffsetInRecord, info.NameLengthChars * 2));
+                }
+
+                if (liveBiggest is not null &&
+                    globalIndex >= MftRecordTable.FirstUserRecordNumber &&
+                    !info.IsDirectory && !info.IsExtension && info.HasName &&
+                    info.DataSizesValid && info.DataRealSize > liveBiggest.Threshold)
+                {
+                    var liveParent = parent[globalIndex];
+                    var liveAlloc = info.DataAllocatedSize > 0
+                        ? info.DataAllocatedSize
+                        : (recordAllocation is not null && info.AllocatedClusters > 0
+                            ? recordAllocation.ToBytes(info.AllocatedClusters)
+                            : info.DataRealSize);
+                    if (names[globalIndex] is { } existingName)
+                    {
+                        liveBiggest.ConsiderResolved(globalIndex, liveParent, existingName, info.DataRealSize, liveAlloc, info.LastWriteFileTime);
+                    }
+                    else
+                    {
+                        liveBiggest.Consider(globalIndex, liveParent, recordSpan.Slice(info.NameOffsetInRecord, info.NameLengthChars * 2), info.DataRealSize, liveAlloc, info.LastWriteFileTime);
+                    }
                 }
 
                 flags[globalIndex] = flag;

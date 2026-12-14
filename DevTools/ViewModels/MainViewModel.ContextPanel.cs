@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using DevTools.Infrastructure;
 using DevTools.Models;
 using DevTools.Services;
@@ -5,15 +6,67 @@ using DevTools.Services.FolderSizes;
 
 namespace DevTools.ViewModels;
 
+public sealed record StorageDriveSummaryItem(
+    string RootPath,
+    string Label,
+    string FileSystem,
+    double UsedPercent,
+    string CapacityText);
+
 public sealed partial class MainViewModel
 {
     private double _leftPanelWidth = PanelLayoutCalculator.DefaultLeftPanelWidth;
     private double _rightPanelWidth = PanelLayoutCalculator.DefaultRightPanelWidth;
 
+    private readonly ObservableCollection<StorageDriveSummaryItem> _storageDriveSummaries = [];
     private StorageContextSelection? _selectedStorageItem;
     private OpenPullRequestItem? _selectedOpenPullRequest;
     private WorktreeItem? _selectedWorktree;
     private ProjectCleanItem? _selectedProject;
+
+    public ObservableCollection<StorageDriveSummaryItem> StorageDriveSummaries => _storageDriveSummaries;
+
+    public bool HasStorageDriveSummaries => _storageDriveSummaries.Count > 0;
+
+    internal void RefreshStorageDriveSummaries()
+    {
+        var drives = _diskUsageAnalyzer.GetCurrentDrives(FolderBrowserShowSystemFiles);
+        var next = new List<StorageDriveSummaryItem>(drives.Count);
+        foreach (var drive in drives)
+        {
+            double usedPercent = 0;
+            string capacityText;
+            if (drive.Space is { TotalBytes: > 0 } space)
+            {
+                usedPercent = Math.Clamp((double)space.UsedBytes * 100.0 / space.TotalBytes, 0, 100);
+                capacityText = $"{ByteFormatter.Format(space.UsedBytes)} used / {ByteFormatter.Format(space.TotalBytes)} · {ByteFormatter.Format(space.FreeBytes)} free";
+            }
+            else
+            {
+                capacityText = string.IsNullOrWhiteSpace(drive.FileSystem) ? "Capacity unavailable" : drive.FileSystem;
+            }
+
+            next.Add(new StorageDriveSummaryItem(
+                drive.RootPath,
+                drive.FriendlyLabel,
+                string.IsNullOrWhiteSpace(drive.FileSystem) ? "Local" : drive.FileSystem,
+                usedPercent,
+                capacityText));
+        }
+
+        if (_storageDriveSummaries.SequenceEqual(next))
+        {
+            return;
+        }
+
+        _storageDriveSummaries.Clear();
+        foreach (var item in next)
+        {
+            _storageDriveSummaries.Add(item);
+        }
+
+        RaisePropertyChanged(nameof(HasStorageDriveSummaries));
+    }
 
     public double LeftPanelWidth
     {
@@ -333,6 +386,16 @@ public sealed partial class MainViewModel
 
     public void SelectOpenPullRequest(OpenPullRequestItem? item) => SelectedOpenPullRequest = item;
 
+    public IReadOnlyList<OpenPullRequestItem> TopActionablePullRequestsPreview =>
+        OpenPullRequests
+            .OrderBy(static pr => pr.ReviewState == PullRequestReviewState.ChangesRequested ? 0
+                : pr.ReviewState == PullRequestReviewState.Approved ? 1
+                : pr.IsDraft ? 3 : 2)
+            .Take(5)
+            .ToArray();
+
+    public bool HasTopActionablePullRequestsPreview => OpenPullRequests.Count > 0;
+
     // ---- Worktrees right-panel context ----
 
     public WorktreeItem? SelectedWorktree
@@ -386,6 +449,15 @@ public sealed partial class MainViewModel
     }
 
     public void SelectWorktree(WorktreeItem? item) => SelectedWorktree = item;
+
+    public IReadOnlyList<WorktreeItem> TopWorktreesPreview =>
+        _allWorktrees
+            .OrderByDescending(static item => item.SizeBytes ?? 0)
+            .ThenBy(static item => item.Path, StringComparer.OrdinalIgnoreCase)
+            .Take(5)
+            .ToArray();
+
+    public bool HasTopWorktreesPreview => _allWorktrees.Count > 0;
 
     // ---- Projects right-panel context ----
 
@@ -464,11 +536,27 @@ public sealed partial class MainViewModel
 
     public void SelectProject(ProjectCleanItem? item) => SelectedProject = item;
 
+    public IReadOnlyList<ProjectCleanItem> TopCleanableProjectsPreview =>
+        _allProjects
+            .OrderByDescending(static item => item.ReclaimableBytes)
+            .ThenBy(static item => item.Name, StringComparer.OrdinalIgnoreCase)
+            .Take(5)
+            .ToArray();
+
+    public bool HasTopCleanableProjectsPreview => _allProjects.Count > 0;
+
     internal void NotifyContextPanelSummariesChanged()
     {
+        RefreshStorageDriveSummaries();
         RaisePropertyChanged(nameof(OpenWorkBreakdownText));
+        RaisePropertyChanged(nameof(TopActionablePullRequestsPreview));
+        RaisePropertyChanged(nameof(HasTopActionablePullRequestsPreview));
         RaisePropertyChanged(nameof(WorktreesContextSummaryText));
+        RaisePropertyChanged(nameof(TopWorktreesPreview));
+        RaisePropertyChanged(nameof(HasTopWorktreesPreview));
         RaisePropertyChanged(nameof(ProjectsContextSummaryText));
+        RaisePropertyChanged(nameof(TopCleanableProjectsPreview));
+        RaisePropertyChanged(nameof(HasTopCleanableProjectsPreview));
         RaisePropertyChanged(nameof(StorageContextActiveFolderText));
         RaisePropertyChanged(nameof(HotFoldersSummaryText));
         RaisePropertyChanged(nameof(SelectedProjectArtifactsDetailText));

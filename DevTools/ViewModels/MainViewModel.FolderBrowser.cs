@@ -513,6 +513,8 @@ public sealed partial class MainViewModel
                 _folderBrowserDrives.Add(drive);
             }
         }
+
+        RefreshStorageDriveSummaries();
     }
 
     private void ShowPendingBrowserDrive(string path, bool scanCompleted = false)

@@ -129,6 +129,20 @@ internal static class NativeResourceApi
         return (long)Math.Min(available, (ulong)long.MaxValue);
     }
 
+    internal static long? ReadCommitHeadroom()
+    {
+        var status = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
+        if (!GlobalMemoryStatusEx(ref status))
+        {
+            return null;
+        }
+
+        // Commit/virtual headroom allows large short-lived in-memory tables (e.g. NTFS MFT) even when
+        // Windows keeps free physical RAM low via Standby cache on a 16 GB laptop.
+        var available = Math.Min(status.AvailableCommit, status.AvailableVirtual);
+        return (long)Math.Min(available, (ulong)long.MaxValue);
+    }
+
     /// <summary>Reads machine-wide CPU time, physical memory and commit charge.</summary>
     internal static SystemCounters ReadSystemCounters()
     {

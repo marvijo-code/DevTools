@@ -204,4 +204,26 @@ public sealed class ScanResourcesTests
         Assert.Throws<InsufficientMemoryException>(() =>
             resources.MftPlan(5_000_000, 5120 * MiB, clusterBytes: 4096, recordBytes: 1024, includeFileNames: true));
     }
+
+    [Fact]
+    public void MftPlan_UsesCommitHeadroomWhenPhysicalFreeIsLowButCommitIsAbundant()
+    {
+        // Mirrors a 16 GB Windows laptop with ~600 MiB free physical RAM and ~9.7 GiB free commit.
+        var healthyCommit = new ScanResources(16, 600 * MiB, 9_700 * MiB);
+        var plan = healthyCommit.MftPlan(6_000_000, 6_144 * MiB, clusterBytes: 4096, recordBytes: 1024, includeFileNames: false);
+        Assert.True(plan.ChunkBytes >= MiB);
+        Assert.True(plan.Parsers >= 1);
+
+        // Still rejects when commit headroom itself is insufficient.
+        var tightCommit = new ScanResources(16, 600 * MiB, 512 * MiB);
+        Assert.Throws<InsufficientMemoryException>(() =>
+            tightCommit.MftPlan(6_000_000, 6_144 * MiB, clusterBytes: 4096, recordBytes: 1024, includeFileNames: false));
+    }
+
+    [Fact]
+    public void WalkWorkerCount_UsesCommitHeadroomWhenPhysicalFreeIsLow()
+    {
+        var resources = new ScanResources(16, 256 * MiB, 6_400 * MiB);
+        Assert.Equal(8, resources.WalkWorkerCount(seekPenalty: false, prioritize: false));
+    }
 }

@@ -119,8 +119,11 @@
     <Style x:Key="NavigationButtonStyle" TargetType="Button">
       <Setter Property="HorizontalAlignment" Value="Stretch" />
       <Setter Property="HorizontalContentAlignment" Value="Left" />
-      <Setter Property="MinHeight" Value="40" />
-      <Setter Property="Padding" Value="10,8" />
+      <Setter Property="MinHeight" Value="38" />
+      <Setter Property="Padding" Value="12,8" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="6" />
     </Style>
     <Style TargetType="ListView">
       <Setter Property="HorizontalAlignment"
@@ -295,32 +298,165 @@
           </Grid.RowDefinitions>
 
           <StackPanel Grid.Row="1"
-                      Spacing="8">
-            <Button Content="Resources"
-                    x:Name="ResourcesNavigationButton" Style="{StaticResource NavigationButtonStyle}"
-                    Click="NavigateToResources_Click" />
-            <Button Content="Processes"
-                    x:Name="ProcessesNavigationButton" Style="{StaticResource NavigationButtonStyle}"
-                    Click="NavigateToKillProcesses_Click" />
-            <Button Content="Runs"
-                    x:Name="RunsNavigationButton" Style="{StaticResource NavigationButtonStyle}"
-                    Click="NavigateToRuns_Click" />
-            <Button Content="Open Work"
-                    x:Name="OpenWorkNavigationButton" Style="{StaticResource NavigationButtonStyle}"
-                    Click="NavigateToOpenWork_Click" />
-            <Button Content="Worktrees"
-                    x:Name="WorktreesNavigationButton" Style="{StaticResource NavigationButtonStyle}"
-                    Click="NavigateToWorktrees_Click" />
-            <Button Content="Projects"
-                    x:Name="ProjectsNavigationButton" Style="{StaticResource NavigationButtonStyle}"
-                    Click="NavigateToProjects_Click" />
-            <Button Content="Storage"
-                    x:Name="StorageNavigationButton" Style="{StaticResource NavigationButtonStyle}"
-                    Click="NavigateToDisk_Click" />
+                      Spacing="6">
+            <Grid>
+              <Border x:Name="ResourcesActiveBackdrop"
+                      CornerRadius="6"
+                      Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                      BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                      BorderThickness="1"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Border x:Name="ResourcesActiveIndicator"
+                      Width="3"
+                      Margin="0,7"
+                      CornerRadius="2"
+                      HorizontalAlignment="Left"
+                      Background="{ThemeResource AccentFillColorDefaultBrush}"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Button Content="Resources"
+                      x:Name="ResourcesNavigationButton"
+                      Style="{StaticResource NavigationButtonStyle}"
+                      Click="NavigateToResources_Click" />
+            </Grid>
+            <Grid>
+              <Border x:Name="ProcessesActiveBackdrop"
+                      CornerRadius="6"
+                      Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                      BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                      BorderThickness="1"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Border x:Name="ProcessesActiveIndicator"
+                      Width="3"
+                      Margin="0,7"
+                      CornerRadius="2"
+                      HorizontalAlignment="Left"
+                      Background="{ThemeResource AccentFillColorDefaultBrush}"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Button Content="Processes"
+                      x:Name="ProcessesNavigationButton"
+                      Style="{StaticResource NavigationButtonStyle}"
+                      Click="NavigateToKillProcesses_Click" />
+            </Grid>
+            <Grid>
+              <Border x:Name="RunsActiveBackdrop"
+                      CornerRadius="6"
+                      Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                      BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                      BorderThickness="1"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Border x:Name="RunsActiveIndicator"
+                      Width="3"
+                      Margin="0,7"
+                      CornerRadius="2"
+                      HorizontalAlignment="Left"
+                      Background="{ThemeResource AccentFillColorDefaultBrush}"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Button Content="Runs"
+                      x:Name="RunsNavigationButton"
+                      Style="{StaticResource NavigationButtonStyle}"
+                      Click="NavigateToRuns_Click" />
+            </Grid>
+            <Grid>
+              <Border x:Name="OpenWorkActiveBackdrop"
+                      CornerRadius="6"
+                      Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                      BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                      BorderThickness="1"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Border x:Name="OpenWorkActiveIndicator"
+                      Width="3"
+                      Margin="0,7"
+                      CornerRadius="2"
+                      HorizontalAlignment="Left"
+                      Background="{ThemeResource AccentFillColorDefaultBrush}"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Button Content="Open Work"
+                      x:Name="OpenWorkNavigationButton"
+                      Style="{StaticResource NavigationButtonStyle}"
+                      Click="NavigateToOpenWork_Click" />
+            </Grid>
+            <Grid>
+              <Border x:Name="WorktreesActiveBackdrop"
+                      CornerRadius="6"
+                      Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                      BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                      BorderThickness="1"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Border x:Name="WorktreesActiveIndicator"
+                      Width="3"
+                      Margin="0,7"
+                      CornerRadius="2"
+                      HorizontalAlignment="Left"
+                      Background="{ThemeResource AccentFillColorDefaultBrush}"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Button Content="Worktrees"
+                      x:Name="WorktreesNavigationButton"
+                      Style="{StaticResource NavigationButtonStyle}"
+                      Click="NavigateToWorktrees_Click" />
+            </Grid>
+            <Grid>
+              <Border x:Name="ProjectsActiveBackdrop"
+                      CornerRadius="6"
+                      Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                      BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                      BorderThickness="1"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Border x:Name="ProjectsActiveIndicator"
+                      Width="3"
+                      Margin="0,7"
+                      CornerRadius="2"
+                      HorizontalAlignment="Left"
+                      Background="{ThemeResource AccentFillColorDefaultBrush}"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Button Content="Projects"
+                      x:Name="ProjectsNavigationButton"
+                      Style="{StaticResource NavigationButtonStyle}"
+                      Click="NavigateToProjects_Click" />
+            </Grid>
+            <Grid>
+              <Border x:Name="StorageActiveBackdrop"
+                      CornerRadius="6"
+                      Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                      BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                      BorderThickness="1"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Border x:Name="StorageActiveIndicator"
+                      Width="3"
+                      Margin="0,7"
+                      CornerRadius="2"
+                      HorizontalAlignment="Left"
+                      Background="{ThemeResource AccentFillColorDefaultBrush}"
+                      Visibility="Collapsed"
+                      IsHitTestVisible="False" />
+              <Button Content="Storage"
+                      x:Name="StorageNavigationButton"
+                      Style="{StaticResource NavigationButtonStyle}"
+                      Click="NavigateToDisk_Click" />
+            </Grid>
+
+            <Border Height="1"
+                    Margin="4,6"
+                    Background="{ThemeResource CardStrokeColorDefaultBrush}" />
+
             <Button Content="Auth"
+                    Opacity="0.80"
                     Style="{StaticResource NavigationButtonStyle}"
                     Click="NavigateToRepos_Click" />
             <Button Content="Logs"
+                    Opacity="0.80"
                     Style="{StaticResource NavigationButtonStyle}"
                     Click="OpenLogs_Click" />
           </StackPanel>
@@ -824,106 +960,153 @@
                 <ColumnDefinition Width="Auto" />
               </Grid.ColumnDefinitions>
 
-              <StackPanel>
-                <TextBlock Text="Disk Usage Analysis"
-                           FontSize="20"
-                           FontWeight="SemiBold"
-                           Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                <TextBlock Text="{Binding DiskUsageHeadline}"
-                           TextWrapping="WrapWholeWords"
-                           Opacity="0.72" />
+              <StackPanel Spacing="2">
                 <StackPanel Orientation="Horizontal"
                             Spacing="8">
-                  <ProgressRing Width="16"
-                                Height="16"
+                  <TextBlock Text="Storage"
+                             FontSize="20"
+                             FontWeight="SemiBold"
+                             Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                  <ProgressRing Width="15"
+                                Height="15"
                                 IsActive="{Binding IsDiskUsageRefreshing}"
                                 VerticalAlignment="Center" />
                   <TextBlock Text="{Binding DiskUsageActivityText}"
                              VerticalAlignment="Center"
                              FontFamily="Consolas"
                              FontSize="12"
-                             Opacity="0.74" />
+                             Opacity="0.72" />
                 </StackPanel>
+                <TextBlock Text="{Binding DiskUsageHeadline}"
+                           TextWrapping="WrapWholeWords"
+                           FontSize="12"
+                           Opacity="0.76" />
                 <TextBlock Text="{Binding DiskUsageStatusText}"
                            TextWrapping="WrapWholeWords"
                            Opacity="0.62"
-                           FontSize="12" />
+                           FontSize="11" />
               </StackPanel>
 
               <Button Grid.Column="1"
-                      Content="Refresh Space Analyzer"
+                      Content="Refresh"
+                      VerticalAlignment="Top"
                       Click="RefreshDiskUsage_Click" />
             </Grid>
 
-            <ScrollViewer x:Name="DiskScroll"
-                          Grid.Row="1"
-                          VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled">
-              <StackPanel Spacing="10">
-                <Border x:Name="FolderBrowserCard"
-                        Padding="12"
-                        CornerRadius="14"
-                        HorizontalAlignment="Stretch"
-                        Background="{ThemeResource LayerFillColorDefaultBrush}"
-                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                        BorderThickness="1">
-                  <StackPanel Spacing="8">
-                    <TextBlock Text="Folder Browser"
-                               FontSize="16"
-                               FontWeight="SemiBold" />
-                    <ItemsControl ItemsSource="{Binding FolderBrowserDrives}">
-                      <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate>
-                          <StackPanel Orientation="Horizontal"
-                                      Spacing="6" />
-                        </ItemsPanelTemplate>
-                      </ItemsControl.ItemsPanel>
-                      <ItemsControl.ItemTemplate>
-                        <DataTemplate x:DataType="vm:FolderBrowserDrive">
-                          <Button Content="{Binding Label}"
-                                  Tag="{Binding Path}"
-                                  Click="BrowseDrive_Click"
-                                  Padding="10,2"
-                                  ToolTipService.ToolTip="{Binding Path}" />
-                        </DataTemplate>
-                      </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                    <Grid ColumnSpacing="8">
-                      <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                      </Grid.ColumnDefinitions>
-                      <Button Content="Up"
-                              Click="BrowseUp_Click"
-                              IsEnabled="{Binding CanFolderBrowserGoUp}"
+            <Grid Grid.Row="1"
+                  RowSpacing="10">
+              <Grid.RowDefinitions>
+                <RowDefinition Height="1.15*" MinHeight="200" />
+                <RowDefinition Height="0.85*" MinHeight="200" />
+              </Grid.RowDefinitions>
+
+              <Border x:Name="FolderBrowserCard"
+                      Grid.Row="0"
+                      Padding="12"
+                      CornerRadius="12"
+                      HorizontalAlignment="Stretch"
+                      VerticalAlignment="Stretch"
+                      Background="{ThemeResource LayerFillColorDefaultBrush}"
+                      BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                      BorderThickness="1">
+                <Grid RowSpacing="6">
+                  <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                  </Grid.RowDefinitions>
+
+                  <Grid Grid.Row="0"
+                        ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="Folders"
+                               FontSize="15"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+                    <ScrollViewer Grid.Column="1"
+                                  HorizontalScrollBarVisibility="Auto"
+                                  VerticalScrollBarVisibility="Disabled">
+                      <ItemsControl ItemsSource="{Binding FolderBrowserDrives}">
+                        <ItemsControl.ItemsPanel>
+                          <ItemsPanelTemplate>
+                            <StackPanel Orientation="Horizontal"
+                                        Spacing="6" />
+                          </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="vm:FolderBrowserDrive">
+                            <Button Content="{Binding Label}"
+                                    Tag="{Binding Path}"
+                                    Click="BrowseDrive_Click"
+                                    Padding="8,2"
+                                    MinHeight="26"
+                                    FontSize="12"
+                                    ToolTipService.ToolTip="{Binding Path}" />
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                    </ScrollViewer>
+                    <CheckBox Grid.Column="2"
+                              Content="On-disk size"
+                              MinWidth="0"
+                              IsChecked="{Binding FolderBrowserUseAllocation, Mode=TwoWay}"
+                              ToolTipService.ToolTip="Switch between logical file sizes and attributed on-disk allocation"
                               VerticalAlignment="Center" />
-                      <TextBlock Grid.Column="1"
-                                 Text="{Binding FolderBrowserPath}"
-                                 FontFamily="Consolas"
-                                 VerticalAlignment="Center"
-                                 TextTrimming="CharacterEllipsis"
-                                 IsTextSelectionEnabled="True" />
-                      <Button Grid.Column="2"
-                              Content="Open in Explorer"
-                              Click="OpenPath_Click"
-                              Tag="{Binding FolderBrowserPath}"
-                              VerticalAlignment="Center" />
-                    </Grid>
-                    <ToggleSwitch AutomationProperties.Name="Folder size measure"
-                                  OffContent="Logical file size"
-                                  OnContent="Attributed allocation"
-                                  IsOn="{Binding FolderBrowserUseAllocation, Mode=TwoWay}" />
-                    <CheckBox Content="Show system folders &amp; files"
+                    <CheckBox Grid.Column="3"
+                              Content="System"
+                              MinWidth="0"
                               IsChecked="{Binding FolderBrowserShowSystemFiles, Mode=TwoWay}"
-                              ToolTipService.ToolTip="Show Windows system folders (such as C:\Windows), system files, and hidden disk partitions." />
+                              ToolTipService.ToolTip="Show operating system folders, system files, and hidden disk partitions."
+                              VerticalAlignment="Center" />
+                  </Grid>
+
+                  <Grid Grid.Row="1"
+                        ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Button Content="Up"
+                            Click="BrowseUp_Click"
+                            IsEnabled="{Binding CanFolderBrowserGoUp}"
+                            Padding="10,3"
+                            MinHeight="28"
+                            VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding FolderBrowserPath}"
+                               FontFamily="Consolas"
+                               FontSize="12"
+                               VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"
+                               IsTextSelectionEnabled="True" />
+                    <Button Grid.Column="2"
+                            Content="Open"
+                            Click="OpenPath_Click"
+                            Tag="{Binding FolderBrowserPath}"
+                            Padding="10,3"
+                            MinHeight="28"
+                            VerticalAlignment="Center"
+                            ToolTipService.ToolTip="Open current folder in File Explorer" />
+                  </Grid>
+
+                  <StackPanel Grid.Row="2"
+                              Spacing="4">
                     <TextBlock Text="{Binding FolderBrowserSummary}"
                                TextWrapping="WrapWholeWords"
-                               FontSize="12"
+                               FontSize="11"
                                Opacity="0.72" />
                     <StackPanel Spacing="2"
                                 Visibility="{Binding HasLiveFolderSizes, Converter={StaticResource BoolToVisibilityConverter}}">
-                      <TextBlock Text="Recently sized folders" FontSize="12" FontWeight="SemiBold" />
+                      <TextBlock Text="Recently sized folders"
+                                 FontSize="11"
+                                 FontWeight="SemiBold" />
                       <ItemsRepeater ItemsSource="{Binding FolderBrowserLiveSizes}">
                         <ItemsRepeater.ItemTemplate>
                           <DataTemplate x:DataType="vm:FolderBrowserLiveSize">
@@ -949,665 +1132,292 @@
                         </ItemsRepeater.ItemTemplate>
                       </ItemsRepeater>
                     </StackPanel>
-                    <ScrollViewer MaxHeight="420"
-                                  VerticalScrollBarVisibility="Auto"
-                                  HorizontalScrollBarVisibility="Disabled">
-                      <ItemsRepeater ItemsSource="{Binding FolderBrowserRows}"
-                                     ElementPrepared="StorageRowPrepared"
-                                     ElementIndexChanged="StorageRowIndexChanged">
-                        <ItemsRepeater.ItemTemplate>
-                          <DataTemplate x:DataType="vm:FolderBrowserRow">
-                            <Grid Style="{StaticResource StorageFolderRowStyle}"
-                                  Margin="0,0,0,1"
-                                  Tapped="SelectFolderBrowserRow_Tapped">
+                  </StackPanel>
+
+                  <ScrollViewer Grid.Row="3"
+                                VerticalScrollBarVisibility="Auto"
+                                HorizontalScrollBarVisibility="Disabled">
+                    <ItemsRepeater ItemsSource="{Binding FolderBrowserRows}"
+                                   ElementPrepared="StorageRowPrepared"
+                                   ElementIndexChanged="StorageRowIndexChanged">
+                      <ItemsRepeater.ItemTemplate>
+                        <DataTemplate x:DataType="vm:FolderBrowserRow">
+                          <Grid Style="{StaticResource StorageFolderRowStyle}"
+                                Margin="0,0,0,1"
+                                Tapped="SelectFolderBrowserRow_Tapped">
+                            <Grid.ColumnDefinitions>
+                              <ColumnDefinition Width="*" />
+                              <ColumnDefinition Width="84" />
+                              <ColumnDefinition Width="120" />
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="AlternateRowShade" Style="{StaticResource StorageFolderStripeStyle}" />
+                            <Grid Margin="{Binding Indent}"
+                                  ColumnSpacing="6">
                               <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="24" />
                                 <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="84" />
-                                <ColumnDefinition Width="120" />
+                                <ColumnDefinition Width="Auto" />
                               </Grid.ColumnDefinitions>
-                              <Border x:Name="AlternateRowShade" Style="{StaticResource StorageFolderStripeStyle}" />
-                              <Grid Margin="{Binding Indent}"
-                                    ColumnSpacing="6">
-                                <Grid.ColumnDefinitions>
-                                  <ColumnDefinition Width="24" />
-                                  <ColumnDefinition Width="*" />
-                                  <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <Button Tag="{Binding Path}"
-                                        Click="ToggleFolderRow_Click"
-                                        Visibility="{Binding ExpandVisibility}"
-                                        Padding="0"
-                                        Width="24"
-                                        Height="24"
-                                        Background="Transparent"
-                                        BorderThickness="0"
-                                        ToolTipService.ToolTip="Expand or collapse this folder">
-                                  <FontIcon Glyph="{Binding ExpandGlyph}"
-                                            FontSize="11" />
-                                </Button>
-                                <FontIcon Glyph="&#xE8A5;"
-                                          FontSize="12"
-                                          Opacity="0.68"
-                                          HorizontalAlignment="Center"
-                                          VerticalAlignment="Center"
-                                          Visibility="{Binding FileIconVisibility}" />
-                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                  <HyperlinkButton Tag="{Binding Path}"
-                                                   IsEnabled="{Binding CanOpen}"
-                                                   Visibility="{Binding FolderLinkVisibility}"
-                                                   Click="OpenFolderInExplorer_Click"
-                                                   HorizontalAlignment="Left"
-                                                   Padding="0"
-                                                   ToolTipService.ToolTip="{Binding Path}">
-                                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" FontSize="13" />
-                                  </HyperlinkButton>
-                                  <TextBlock Text="{Binding Name}"
-                                             TextTrimming="CharacterEllipsis"
-                                             FontSize="13"
-                                             Visibility="{Binding PlainNameVisibility}"
-                                             ToolTipService.ToolTip="{Binding Path}" />
-                                  <TextBlock Text="{Binding DetailText}"
-                                             FontFamily="Consolas"
-                                             FontSize="11"
-                                             Opacity="0.66" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="2"
-                                            Orientation="Horizontal"
-                                            Spacing="4"
-                                            VerticalAlignment="Center">
-                                  <Button Content="Empty"
-                                          Tag="{Binding Path}"
-                                          Click="ClearFolder_Click"
-                                          Visibility="{Binding EmptyFolderVisibility}"
-                                          Padding="7,2"
-                                          MinHeight="24"
-                                          FontSize="11"
-                                          VerticalAlignment="Center"
-                                          ToolTipService.ToolTip="Delete everything inside this folder and keep the folder itself" />
-                                  <Button Content="Delete"
-                                          Tag="{Binding}"
-                                          Click="DeleteFolderBrowserPath_Click"
-                                          Visibility="{Binding DeleteVisibility}"
-                                          Padding="8,2"
-                                          MinHeight="24"
-                                          FontSize="11"
-                                          VerticalAlignment="Center"
-                                          ToolTipService.ToolTip="Delete this file or folder (user items move to Recycle Bin; system paths need administrator confirmation)" />
-                                </StackPanel>
-                              </Grid>
-                              <ProgressBar Grid.Column="1"
-                                           Value="{Binding SharePercent}"
-                                           Visibility="{Binding HasMeasuredShare, Converter={StaticResource BoolToVisibilityConverter}}"
-                                           Maximum="100"
-                                           VerticalAlignment="Center" />
-                              <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                                <TextBlock Text="{Binding SizeText}"
-                                           FontWeight="SemiBold"
-                                           HorizontalAlignment="Right" />
-                                <TextBlock Text="scanned"
-                                           FontSize="10"
-                                           Opacity="0.72"
-                                           HorizontalAlignment="Right"
-                                           Visibility="{Binding HasScannedSize, Converter={StaticResource BoolToVisibilityConverter}}" />
+                              <Button Tag="{Binding Path}"
+                                      Click="ToggleFolderRow_Click"
+                                      Visibility="{Binding ExpandVisibility}"
+                                      Padding="0"
+                                      Width="24"
+                                      Height="24"
+                                      Background="Transparent"
+                                      BorderThickness="0"
+                                      ToolTipService.ToolTip="Expand or collapse this folder">
+                                <FontIcon Glyph="{Binding ExpandGlyph}"
+                                          FontSize="11" />
+                              </Button>
+                              <FontIcon Glyph="&#xE8A5;"
+                                        FontSize="12"
+                                        Opacity="0.68"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        Visibility="{Binding FileIconVisibility}" />
+                              <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <HyperlinkButton Tag="{Binding Path}"
+                                                 IsEnabled="{Binding CanOpen}"
+                                                 Visibility="{Binding FolderLinkVisibility}"
+                                                 Click="OpenFolderInExplorer_Click"
+                                                 HorizontalAlignment="Left"
+                                                 Padding="0"
+                                                 ToolTipService.ToolTip="{Binding Path}">
+                                  <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" FontSize="13" />
+                                </HyperlinkButton>
+                                <TextBlock Text="{Binding Name}"
+                                           TextTrimming="CharacterEllipsis"
+                                           FontSize="13"
+                                           Visibility="{Binding PlainNameVisibility}"
+                                           ToolTipService.ToolTip="{Binding Path}" />
+                                <TextBlock Text="{Binding DetailText}"
+                                           FontFamily="Consolas"
+                                           FontSize="11"
+                                           Opacity="0.66" />
+                              </StackPanel>
+                              <StackPanel Grid.Column="2"
+                                          Orientation="Horizontal"
+                                          Spacing="4"
+                                          VerticalAlignment="Center">
+                                <Button Content="Empty"
+                                        Tag="{Binding Path}"
+                                        Click="ClearFolder_Click"
+                                        Visibility="{Binding EmptyFolderVisibility}"
+                                        Padding="7,2"
+                                        MinHeight="24"
+                                        FontSize="11"
+                                        VerticalAlignment="Center"
+                                        ToolTipService.ToolTip="Delete everything inside this folder and keep the folder itself" />
+                                <Button Content="Delete"
+                                        Tag="{Binding}"
+                                        Click="DeleteFolderBrowserPath_Click"
+                                        Visibility="{Binding DeleteVisibility}"
+                                        Padding="8,2"
+                                        MinHeight="24"
+                                        FontSize="11"
+                                        VerticalAlignment="Center"
+                                        ToolTipService.ToolTip="Delete this file or folder (user items move to Recycle Bin; system paths need administrator confirmation)" />
                               </StackPanel>
                             </Grid>
-                          </DataTemplate>
-                        </ItemsRepeater.ItemTemplate>
-                      </ItemsRepeater>
-                    </ScrollViewer>
-                  </StackPanel>
-                </Border>
-
-                <Border x:Name="CleanupOptionsCard"
-                        Padding="12"
-                        CornerRadius="10"
-                        HorizontalAlignment="Stretch"
-                        Background="{ThemeResource LayerFillColorDefaultBrush}"
-                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                        BorderThickness="1">
-                  <StackPanel Spacing="10">
-                    <Grid ColumnSpacing="10">
-                      <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                      </Grid.ColumnDefinitions>
-
-                      <StackPanel Spacing="2">
-                        <StackPanel Orientation="Horizontal"
-                                    Spacing="8">
-                          <TextBlock Text="Cleanup options"
-                                     FontSize="16"
-                                     FontWeight="SemiBold" />
-                          <ProgressRing Width="14"
-                                        Height="14"
-                                        IsActive="{Binding IsCleanupRefreshing}"
-                                        VerticalAlignment="Center" />
-                        </StackPanel>
-                        <TextBlock Text="{Binding CleanupSummary}"
-                                   TextWrapping="WrapWholeWords"
-                                   FontSize="12"
-                                   Opacity="0.76" />
-                      </StackPanel>
-
-                      <Button Grid.Column="1"
-                              Content="Check again"
-                              Click="RefreshCleanupOptions_Click"
-                              IsEnabled="{Binding CanRefreshCleanupOptions}"
-                              VerticalAlignment="Top" />
-                    </Grid>
-
-                    <ItemsControl ItemsSource="{Binding CleanupOptions}">
-                      <ItemsControl.ItemTemplate>
-                        <DataTemplate x:DataType="models:CleanupOption">
-                          <Border Padding="10"
-                                  Margin="0,0,0,8"
-                                  CornerRadius="10"
-                                  HorizontalAlignment="Stretch"
-                                  Background="{Binding VerdictBackgroundBrush}"
-                                  BorderBrush="{Binding VerdictBorderBrush}"
-                                  BorderThickness="1">
-                            <Grid ColumnSpacing="12">
-                              <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="Auto" />
-                              </Grid.ColumnDefinitions>
-
-                              <Border Padding="8,3"
-                                      MinWidth="76"
-                                      CornerRadius="6"
-                                      VerticalAlignment="Top"
-                                      Background="{Binding VerdictAccentBrush}">
-                                <TextBlock Text="{Binding VerdictText}"
-                                           Foreground="{Binding VerdictBadgeForegroundBrush}"
-                                           HorizontalAlignment="Center"
-                                           FontSize="12"
-                                           FontWeight="SemiBold" />
-                              </Border>
-
-                              <StackPanel Grid.Column="1"
-                                          Spacing="3">
-                                <TextBlock Text="{Binding Title}"
-                                           FontSize="14"
-                                           FontWeight="SemiBold" />
-                                <TextBlock Text="{Binding Reason}"
-                                           FontSize="12"
-                                           Opacity="0.82"
-                                           TextWrapping="WrapWholeWords" />
-                                <TextBlock Text="{Binding ResultText}"
-                                           FontSize="12"
-                                           FontWeight="SemiBold"
-                                           TextWrapping="WrapWholeWords" />
-                              </StackPanel>
-
-                              <TextBlock Grid.Column="2"
-                                         Text="{Binding SizeText}"
-                                         FontFamily="Consolas"
+                            <ProgressBar Grid.Column="1"
+                                         Value="{Binding SharePercent}"
+                                         Visibility="{Binding HasMeasuredShare, Converter={StaticResource BoolToVisibilityConverter}}"
+                                         Maximum="100"
+                                         VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                              <TextBlock Text="{Binding SizeText}"
                                          FontWeight="SemiBold"
-                                         VerticalAlignment="Top" />
-
-                              <Button Grid.Column="3"
-                                      Content="{Binding ActionText}"
-                                      Click="RunCleanupOption_Click"
-                                      Tag="{Binding}"
-                                      IsEnabled="{Binding CanRun}"
-                                      MinWidth="130"
-                                      VerticalAlignment="Top" />
-                            </Grid>
-                          </Border>
+                                         HorizontalAlignment="Right" />
+                              <TextBlock Text="scanned"
+                                         FontSize="10"
+                                         Opacity="0.72"
+                                         HorizontalAlignment="Right"
+                                         Visibility="{Binding HasScannedSize, Converter={StaticResource BoolToVisibilityConverter}}" />
+                            </StackPanel>
+                          </Grid>
                         </DataTemplate>
-                      </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                  </StackPanel>
-                </Border>
+                      </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
+                  </ScrollViewer>
+                </Grid>
+              </Border>
 
-                <Border Padding="10,8"
-                        CornerRadius="10"
-                        Background="{ThemeResource AccentFillColorSecondaryBrush}"
-                        Visibility="{Binding ShowElevationHint, Converter={StaticResource BoolToVisibilityConverter}}">
-                  <Grid ColumnSpacing="10">
+              <Border x:Name="BiggestFilesCard"
+                      Grid.Row="1"
+                      Padding="12"
+                      CornerRadius="12"
+                      HorizontalAlignment="Stretch"
+                      VerticalAlignment="Stretch"
+                      Background="{ThemeResource LayerFillColorDefaultBrush}"
+                      BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                      BorderThickness="1">
+                <Grid RowSpacing="6">
+                  <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                  </Grid.RowDefinitions>
+
+                  <Grid Grid.Row="0"
+                        ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                       <ColumnDefinition Width="*" />
                       <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock Text="Not running as administrator. Folder sizes come from a low-priority folder walk. Restart as admin to read the NTFS Master File Table directly."
-                               TextWrapping="WrapWholeWords"
-                               VerticalAlignment="Center"
-                               FontSize="12" />
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="8">
+                      <TextBlock Text="Biggest Files"
+                                 FontSize="15"
+                                 FontWeight="SemiBold"
+                                 VerticalAlignment="Center" />
+                      <ProgressRing Width="14"
+                                    Height="14"
+                                    IsActive="{Binding IsBiggestFilesActive}"
+                                    VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding BiggestFilesStatusText}"
+                                 VerticalAlignment="Center"
+                                 FontFamily="Consolas"
+                                 FontSize="11"
+                                 Opacity="0.72"
+                                 TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <Border Grid.Column="1"
+                            Padding="8,2"
+                            CornerRadius="6"
+                            VerticalAlignment="Center"
+                            Background="{ThemeResource AccentFillColorSecondaryBrush}">
+                      <TextBlock Text="{Binding VisibleBiggestFilesText}"
+                                 FontSize="12"
+                                 FontWeight="SemiBold" />
+                    </Border>
+                  </Grid>
+
+                  <Grid Grid.Row="1"
+                        ColumnSpacing="6">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox Grid.Column="0"
+                             PlaceholderText="Scan root or folder"
+                             Text="{Binding BiggestFilesScanRoot, Mode=TwoWay}" />
                     <Button Grid.Column="1"
-                            Content="Restart as Admin"
-                            Click="RestartAsAdmin_Click"
+                            Content="System Drive"
+                            Click="SetBiggestFilesRootSystem_Click"
+                            Padding="8,4"
+                            FontSize="12"
+                            VerticalAlignment="Center" />
+                    <Button Grid.Column="2"
+                            Content="Active Folder"
+                            Click="SetBiggestFilesRootActiveFolder_Click"
+                            Padding="8,4"
+                            FontSize="12"
+                            VerticalAlignment="Center" />
+                    <Button Grid.Column="3"
+                            Content="User Profile"
+                            Click="SetBiggestFilesRootUserProfile_Click"
+                            Padding="8,4"
+                            FontSize="12"
                             VerticalAlignment="Center" />
                   </Grid>
-                </Border>
 
-                <Border Padding="12"
-                        CornerRadius="14"
-                        HorizontalAlignment="Stretch"
-                        Background="{ThemeResource LayerFillColorDefaultBrush}"
-                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                        BorderThickness="1">
-                  <StackPanel Spacing="4">
-                    <TextBlock Text="Startup and admin rights"
-                               FontSize="16"
-                               FontWeight="SemiBold" />
-                    <ToggleSwitch Header="Start DevTools as administrator"
-                                  IsOn="{Binding RunAsAdministrator, Mode=TwoWay}"
-                                  OnContent="On (fast NTFS folder scans)"
-                                  OffContent="Off (slower folder scans)" />
-                    <TextBlock Text="{Binding ElevationPreferenceText}"
-                               TextWrapping="WrapWholeWords"
-                               FontSize="12"
-                               Opacity="0.72" />
-                    <TextBlock Text="Administrator rights are the default because the fast folder scan needs them. The choice applies the next time you open DevTools from the Start menu. Use the 'DevTools (no admin)' shortcut to skip admin rights for one launch without changing this setting."
-                               TextWrapping="WrapWholeWords"
-                               FontSize="11"
-                               Opacity="0.6" />
-                  </StackPanel>
-                </Border>
+                  <Grid Grid.Row="2"
+                        ColumnSpacing="6">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ComboBox Grid.Column="0"
+                              MinWidth="78"
+                              ItemsSource="{Binding BiggestFilesTopCountOptions}"
+                              SelectedItem="{Binding BiggestFilesTopCount, Mode=TwoWay}" />
+                    <TextBox Grid.Column="1"
+                             PlaceholderText="Filter biggest files by name or path..."
+                             Text="{Binding BiggestFilesFilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <Button Grid.Column="2"
+                            Content="Scan"
+                            Click="StartBiggestFilesScan_Click"
+                            Padding="10,4"
+                            VerticalAlignment="Center" />
+                    <Button Grid.Column="3"
+                            Content="Cancel"
+                            Click="CancelBiggestFilesScan_Click"
+                            IsEnabled="{Binding IsBiggestFilesScanning}"
+                            Padding="10,4"
+                            VerticalAlignment="Center" />
+                  </Grid>
 
-                <Border Padding="12"
-                        CornerRadius="14"
-                        HorizontalAlignment="Stretch"
-                        Background="{ThemeResource LayerFillColorDefaultBrush}"
-                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                        BorderThickness="1">
-                  <StackPanel Spacing="8">
-                    <TextBlock Text="Bulk Cleanup"
-                               FontSize="16"
-                               FontWeight="SemiBold" />
-                    <TextBlock Text="{Binding BulkCleanupHeadline}"
-                               TextWrapping="WrapWholeWords"
-                               Opacity="0.72"
-                               FontSize="12" />
-
-                    <Grid ColumnSpacing="8">
-                      <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                      </Grid.ColumnDefinitions>
-                      <Button Grid.Column="0"
-                              Content="{Binding BulkCleanupButtonText}"
-                              Click="BulkCleanup_Click"
-                              IsEnabled="{Binding IsBulkCleanupAvailable}"
-                              VerticalAlignment="Center" />
-                      <Button Grid.Column="1"
-                              Content="Cancel"
-                              Click="CancelBulkCleanup_Click"
-                              IsEnabled="{Binding IsBulkCleanupRunning}"
-                              VerticalAlignment="Center" />
-                      <ProgressRing Grid.Column="2"
-                                    Width="16"
-                                    Height="16"
-                                    HorizontalAlignment="Left"
-                                    IsActive="{Binding IsBulkCleanupRunning}"
-                                    VerticalAlignment="Center" />
-                    </Grid>
-
-                    <TextBlock Text="{Binding BulkCleanupStatusText}"
-                               TextWrapping="WrapWholeWords"
-                               FontFamily="Consolas"
-                               FontSize="12"
-                               Opacity="0.8" />
-                    <TextBlock Text="{Binding BulkCleanupAvailabilityText}"
-                               TextWrapping="WrapWholeWords"
-                               FontSize="11"
-                               Opacity="0.6" />
-
-                    <Expander Header="Cleanup report"
+                  <ListView Grid.Row="3"
+                            ItemsSource="{Binding BiggestFiles}"
+                            HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Stretch"
+                            SelectionMode="None">
+                    <ListView.ItemTemplate>
+                      <DataTemplate x:DataType="models:BiggestFileEntry">
+                        <Grid ColumnSpacing="8"
                               HorizontalAlignment="Stretch"
-                              Visibility="{Binding HasBulkCleanupReport, Converter={StaticResource BoolToVisibilityConverter}}">
-                      <ScrollViewer MaxHeight="260"
-                                    VerticalScrollBarVisibility="Auto"
-                                    HorizontalScrollBarVisibility="Auto">
-                        <TextBlock Text="{Binding BulkCleanupReportText}"
-                                   FontFamily="Consolas"
-                                   FontSize="11"
-                                   TextWrapping="NoWrap"
-                                   IsTextSelectionEnabled="True" />
-                      </ScrollViewer>
-                    </Expander>
-                  </StackPanel>
-                </Border>
+                              Margin="0,0,0,2"
+                              Tapped="SelectBiggestFile_Tapped">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                          </Grid.ColumnDefinitions>
 
-                <TextBlock Text="{Binding DiskUsageAnalysis}"
-                           TextWrapping="WrapWholeWords"
-                           Opacity="0.82"
-                           Visibility="{Binding ShowDiskUsageAnalysisBanner, Converter={StaticResource BoolToVisibilityConverter}}" />
-
-                <ItemsControl ItemsSource="{Binding DiskUsageSections}">
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="models:DiskUsageSection">
-                      <Expander Header="{Binding Title}"
-                                HorizontalAlignment="Stretch"
-                                IsExpanded="{Binding IsExpanded, Mode=TwoWay}">
-                        <Border x:Name="DiskSectionContent"
-                                x:Load="{x:Bind IsExpanded, Mode=OneWay}"
-                                Padding="10"
-                                Margin="0,0,0,8"
-                                CornerRadius="14"
-                                HorizontalAlignment="Stretch"
-                                Background="{ThemeResource LayerFillColorDefaultBrush}"
-                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                BorderThickness="1">
-                          <StackPanel Spacing="8">
-                            <TextBlock Text="{Binding Summary}"
-                                       TextWrapping="WrapWholeWords"
-                                       Opacity="0.76"
-                                       FontSize="12" />
-
-                            <ItemsRepeater ItemsSource="{Binding Entries}"
-                                           Visibility="{Binding HasEntries, Converter={StaticResource BoolToVisibilityConverter}}"
-                                           ElementPrepared="StorageRowPrepared"
-                                           ElementIndexChanged="StorageRowIndexChanged">
-                              <ItemsRepeater.ItemTemplate>
-                                <DataTemplate x:DataType="models:DiskUsageEntry">
-                                  <StackPanel Spacing="1" Margin="0,0,0,2">
-                                    <Grid Style="{StaticResource StorageFolderRowStyle}"
-                                          Tapped="SelectDiskUsageEntry_Tapped">
-                                      <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="120" />
-                                        <ColumnDefinition Width="178" />
-                                      </Grid.ColumnDefinitions>
-                                      <Border x:Name="AlternateRowShade"
-                                              Style="{StaticResource StorageFolderStripeStyle}" />
-                                      <Grid ColumnSpacing="6">
-                                        <Grid.ColumnDefinitions>
-                                          <ColumnDefinition Width="28" />
-                                          <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <Button Content="{Binding ExpandGlyph}"
-                                                Click="ToggleDiskEntry_Click"
-                                                Tag="{Binding}"
-                                                Padding="4,0"
-                                                VerticalAlignment="Center"
-                                                Visibility="{Binding CanExpand, Converter={StaticResource BoolToVisibilityConverter}}"
-                                                ToolTipService.ToolTip="Expand or collapse the largest children" />
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                          <HyperlinkButton Tag="{Binding Path}"
-                                                           Click="OpenPath_Click"
-                                                           IsEnabled="{Binding ExistsOnDisk}"
-                                                           HorizontalAlignment="Left"
-                                                           Padding="0"
-                                                           ToolTipService.ToolTip="{Binding Path}">
-                                            <TextBlock Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis" FontSize="13" />
-                                          </HyperlinkButton>
-                                          <TextBlock Text="{Binding Note}"
-                                                     FontFamily="Consolas"
-                                                     FontSize="11"
-                                                     Opacity="0.66"
-                                                     TextWrapping="WrapWholeWords" />
-                                        </StackPanel>
-                                      </Grid>
-                                      <TextBlock Grid.Column="1"
-                                                 Text="{Binding Usage}"
-                                                 VerticalAlignment="Center"
-                                                 HorizontalAlignment="Right"
-                                                 TextAlignment="Right"
-                                                 TextWrapping="Wrap"
-                                                 FontWeight="SemiBold" />
-                                      <StackPanel Grid.Column="2"
-                                                  Orientation="Horizontal"
-                                                  Spacing="6"
-                                                  HorizontalAlignment="Right"
-                                                  VerticalAlignment="Center">
-                                        <Button Content="Empty"
-                                                Click="ClearFolder_Click"
-                                                Tag="{Binding Path}"
-                                                IsEnabled="{Binding CanClear}"
-                                                Padding="8,4"
-                                                FontSize="12"
-                                                ToolTipService.ToolTip="Empty this folder and keep the folder itself" />
-                                        <Button Content="Delete"
-                                                Click="DeletePath_Click"
-                                                Tag="{Binding Path}"
-                                                IsEnabled="{Binding CanDelete}"
-                                                Padding="8,4"
-                                                FontSize="12"
-                                                ToolTipService.ToolTip="Delete this folder or file (user items move to Recycle Bin; system paths need administrator confirmation)" />
-                                      </StackPanel>
-                                    </Grid>
-
-                                    <ItemsRepeater ItemsSource="{Binding FlatChildren}"
-                                                   ElementPrepared="StorageRowPrepared"
-                                                   ElementIndexChanged="StorageRowIndexChanged"
-                                                   Visibility="{Binding IsExpanded, Converter={StaticResource BoolToVisibilityConverter}}">
-                                      <ItemsRepeater.ItemTemplate>
-                                        <DataTemplate x:DataType="models:DiskUsageEntry">
-                                          <Grid Style="{StaticResource StorageFolderRowStyle}"
-                                                Margin="0,0,0,1"
-                                                Tapped="SelectDiskUsageEntry_Tapped">
-                                            <Grid.ColumnDefinitions>
-                                              <ColumnDefinition Width="*" />
-                                              <ColumnDefinition Width="120" />
-                                              <ColumnDefinition Width="178" />
-                                            </Grid.ColumnDefinitions>
-                                            <Border x:Name="AlternateRowShade"
-                                                    Style="{StaticResource StorageFolderStripeStyle}" />
-                                            <Grid Margin="18,0,0,0" ColumnSpacing="6">
-                                              <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto" />
-                                                <ColumnDefinition Width="28" />
-                                                <ColumnDefinition Width="*" />
-                                              </Grid.ColumnDefinitions>
-                                              <Border Width="{Binding IndentPixels}" />
-                                              <Button Grid.Column="1"
-                                                      Content="{Binding ExpandGlyph}"
-                                                      Click="ToggleDiskEntry_Click"
-                                                      Tag="{Binding}"
-                                                      Padding="4,0"
-                                                      VerticalAlignment="Center"
-                                                      Visibility="{Binding CanExpand, Converter={StaticResource BoolToVisibilityConverter}}"
-                                                      ToolTipService.ToolTip="Expand or collapse this folder" />
-                                              <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                                                <HyperlinkButton Tag="{Binding Path}"
-                                                                 Click="OpenPath_Click"
-                                                                 HorizontalAlignment="Left"
-                                                                 Padding="0"
-                                                                 ToolTipService.ToolTip="{Binding Path}">
-                                                  <TextBlock Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis" FontSize="12" />
-                                                </HyperlinkButton>
-                                                <TextBlock Text="{Binding Note}"
-                                                           FontFamily="Consolas"
-                                                           FontSize="10"
-                                                           Opacity="0.66"
-                                                           TextWrapping="WrapWholeWords" />
-                                              </StackPanel>
-                                            </Grid>
-                                            <TextBlock Grid.Column="1"
-                                                       Text="{Binding Usage}"
-                                                       VerticalAlignment="Center"
-                                                       HorizontalAlignment="Right"
-                                                       TextAlignment="Right"
-                                                       TextWrapping="Wrap"
-                                                       FontWeight="SemiBold"
-                                                       FontSize="12" />
-                                            <StackPanel Grid.Column="2"
-                                                        Orientation="Horizontal"
-                                                        Spacing="6"
-                                                        HorizontalAlignment="Right"
-                                                        VerticalAlignment="Center">
-                                              <Button Content="Empty"
-                                                      Click="ClearFolder_Click"
-                                                      Tag="{Binding Path}"
-                                                      IsEnabled="{Binding CanClear}"
-                                                      Padding="8,3"
-                                                      FontSize="11"
-                                                      ToolTipService.ToolTip="Empty this folder and keep the folder itself" />
-                                              <Button Content="Delete"
-                                                      Click="DeletePath_Click"
-                                                      Tag="{Binding Path}"
-                                                      IsEnabled="{Binding CanDelete}"
-                                                      Padding="8,3"
-                                                      FontSize="11"
-                                                      ToolTipService.ToolTip="Delete this folder or file (user items move to Recycle Bin; system paths need administrator confirmation)" />
-                                            </StackPanel>
-                                          </Grid>
-                                        </DataTemplate>
-                                      </ItemsRepeater.ItemTemplate>
-                                    </ItemsRepeater>
-                                  </StackPanel>
-                                </DataTemplate>
-                              </ItemsRepeater.ItemTemplate>
-                            </ItemsRepeater>
+                          <StackPanel VerticalAlignment="Center">
+                            <HyperlinkButton Content="{Binding FileName}"
+                                             Click="RevealBiggestFile_Click"
+                                             Tag="{Binding Path}"
+                                             HorizontalAlignment="Left"
+                                             Padding="0"
+                                             FontSize="13" />
+                            <TextBlock Text="{Binding DirectoryPath}"
+                                       FontFamily="Consolas"
+                                       FontSize="11"
+                                       Opacity="0.62"
+                                       TextTrimming="CharacterEllipsis"
+                                       ToolTipService.ToolTip="{Binding Path}" />
+                            <TextBlock Text="{Binding Note}"
+                                       FontSize="10"
+                                       Opacity="0.66" />
                           </StackPanel>
-                        </Border>
-                      </Expander>
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
 
-                <Border Padding="12"
-                        CornerRadius="14"
-                        HorizontalAlignment="Stretch"
-                        Background="{ThemeResource LayerFillColorDefaultBrush}"
-                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                        BorderThickness="1">
-                  <StackPanel Spacing="8">
-                    <TextBlock Text="Biggest Files"
-                               FontSize="16"
-                               FontWeight="SemiBold" />
-                    <TextBlock Text="{Binding BiggestFilesHeadline}"
-                               TextWrapping="WrapWholeWords"
-                               Opacity="0.72"
-                               FontSize="12" />
-
-                    <Grid ColumnSpacing="8">
-                      <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
-                      </Grid.ColumnDefinitions>
-                      <TextBox Grid.Column="0"
-                               Header="Scan root or folder"
-                               Text="{Binding BiggestFilesScanRoot, Mode=TwoWay}" />
-                      <Button Grid.Column="1"
-                              Content="C:\"
-                              Click="SetBiggestFilesRootSystem_Click"
-                              VerticalAlignment="Bottom" />
-                      <Button Grid.Column="2"
-                              Content="C:\dev"
-                              Click="SetBiggestFilesRootDev_Click"
-                              VerticalAlignment="Bottom" />
-                    </Grid>
-
-                    <Grid ColumnSpacing="8">
-                      <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
-                      </Grid.ColumnDefinitions>
-                      <ComboBox Grid.Column="0"
-                                Header="Top"
-                                MinWidth="88"
-                                ItemsSource="{Binding BiggestFilesTopCountOptions}"
-                                SelectedItem="{Binding BiggestFilesTopCount, Mode=TwoWay}" />
-                      <TextBox Grid.Column="1"
-                               Header="Search"
-                               PlaceholderText="name, folder, path..."
-                               Text="{Binding BiggestFilesFilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                      <Button Grid.Column="2"
-                              Content="Scan"
-                              Click="StartBiggestFilesScan_Click"
-                              VerticalAlignment="Bottom" />
-                      <Button Grid.Column="3"
-                              Content="Cancel"
-                              Click="CancelBiggestFilesScan_Click"
-                              IsEnabled="{Binding IsBiggestFilesScanning}"
-                              VerticalAlignment="Bottom" />
-                    </Grid>
-
-                    <Grid ColumnSpacing="10">
-                      <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                      </Grid.ColumnDefinitions>
-                      <StackPanel Orientation="Horizontal"
-                                  Spacing="8">
-                        <ProgressRing Width="16"
-                                      Height="16"
-                                      IsActive="{Binding IsBiggestFilesScanning}"
-                                      VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding BiggestFilesStatusText}"
-                                   VerticalAlignment="Center"
-                                   FontFamily="Consolas"
-                                   FontSize="12"
-                                   Opacity="0.74"
-                                   TextWrapping="WrapWholeWords" />
-                      </StackPanel>
-                      <Border Grid.Column="1"
-                              Padding="10,5"
-                              CornerRadius="8"
-                              VerticalAlignment="Center"
-                              Background="{ThemeResource AccentFillColorSecondaryBrush}">
-                        <TextBlock Text="{Binding VisibleBiggestFilesText}"
-                                   FontWeight="SemiBold" />
-                      </Border>
-                    </Grid>
-
-                    <ListView ItemsSource="{Binding BiggestFiles}"
-                              HorizontalAlignment="Stretch"
-                              HorizontalContentAlignment="Stretch"
-                              MaxHeight="460"
-                              SelectionMode="None">
-                      <ListView.ItemTemplate>
-                        <DataTemplate x:DataType="models:BiggestFileEntry">
-                          <Grid ColumnSpacing="10"
-                                HorizontalAlignment="Stretch"
-                                Margin="0,0,0,4"
-                                Tapped="SelectBiggestFile_Tapped">
-                            <Grid.ColumnDefinitions>
-                              <ColumnDefinition Width="*" />
-                              <ColumnDefinition Width="Auto" />
-                              <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-
-                            <StackPanel>
-                              <HyperlinkButton Content="{Binding FileName}"
-                                               Click="RevealBiggestFile_Click"
-                                               Tag="{Binding Path}"
-                                               HorizontalAlignment="Left"
-                                               FontSize="13" />
-                              <TextBlock Text="{Binding DirectoryPath}"
-                                         FontFamily="Consolas"
-                                         FontSize="11"
-                                         Opacity="0.6"
-                                         TextWrapping="WrapWholeWords" />
-                              <TextBlock Text="{Binding Note}"
-                                         FontSize="11"
-                                         Opacity="0.66" />
-                            </StackPanel>
-
-                            <TextBlock Grid.Column="1"
-                                       Text="{Binding Usage}"
-                                       VerticalAlignment="Top"
-                                       FontWeight="SemiBold"
-                                       Margin="10,6,0,0" />
-                            <StackPanel Grid.Column="2"
-                                        Orientation="Horizontal"
-                                        Spacing="6"
-                                        VerticalAlignment="Top"
-                                        Margin="10,2,0,0">
-                              <Button Content="Copy"
-                                      Click="CopyBiggestFilePath_Click"
-                                      Tag="{Binding}" />
-                              <Button Content="Delete"
-                                      Click="DeleteBiggestFile_Click"
-                                      Tag="{Binding}" />
-                            </StackPanel>
-                          </Grid>
-                        </DataTemplate>
-                      </ListView.ItemTemplate>
-                    </ListView>
-                  </StackPanel>
-                </Border>
-
-              </StackPanel>
-            </ScrollViewer>
+                          <TextBlock Grid.Column="1"
+                                     Text="{Binding Usage}"
+                                     VerticalAlignment="Center"
+                                     FontFamily="Consolas"
+                                     FontWeight="SemiBold"
+                                     Margin="6,0,0,0" />
+                          <StackPanel Grid.Column="2"
+                                      Orientation="Horizontal"
+                                      Spacing="4"
+                                      VerticalAlignment="Center">
+                            <Button Content="Copy"
+                                    Click="CopyBiggestFilePath_Click"
+                                    Tag="{Binding}"
+                                    Padding="7,2"
+                                    MinHeight="24"
+                                    FontSize="11" />
+                            <Button Content="Delete"
+                                    Click="DeleteBiggestFile_Click"
+                                    Tag="{Binding}"
+                                    Padding="7,2"
+                                    MinHeight="24"
+                                    FontSize="11" />
+                          </StackPanel>
+                        </Grid>
+                      </DataTemplate>
+                    </ListView.ItemTemplate>
+                  </ListView>
+                </Grid>
+              </Border>
+            </Grid>
           </Grid>
 
           <Grid x:Name="ResourcesContentPane"
@@ -2576,7 +2386,7 @@
               </Grid.ColumnDefinitions>
 
               <TextBox Header="Projects root folder"
-                       PlaceholderText="C:\dev"
+                       PlaceholderText="Folder containing git repos or projects"
                        Text="{Binding ProjectsScanRoot, Mode=TwoWay}" />
               <TextBox Grid.Column="1"
                        Header="Search"
@@ -3059,7 +2869,7 @@
           <ScrollViewer x:Name="StorageOverviewScroll"
                         x:Load="False" Grid.Row="1" Visibility="Collapsed"
                         VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-            <StackPanel Spacing="12">
+            <StackPanel Spacing="10">
               <Border Style="{StaticResource ContextCardStyle}"
                       Visibility="{Binding HasSelectedStorageItem, Converter={StaticResource BoolToVisibilityConverter}}">
                 <StackPanel Spacing="8">
@@ -3069,13 +2879,13 @@
                       <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <TextBlock Text="{Binding SelectedStorageItem.Title}"
-                               FontSize="16"
+                               FontSize="15"
                                FontWeight="SemiBold"
                                TextWrapping="WrapWholeWords" />
                     <TextBlock Grid.Column="1"
                                Text="{Binding SelectedStorageItem.SizeText}"
                                FontFamily="Consolas"
-                               FontSize="14"
+                               FontSize="13"
                                FontWeight="SemiBold"
                                VerticalAlignment="Center" />
                   </Grid>
@@ -3100,70 +2910,369 @@
                              Opacity="0.72"
                              TextWrapping="WrapWholeWords"
                              Visibility="{Binding SelectedStorageItem.HasDetail, Converter={StaticResource BoolToVisibilityConverter}}" />
-                  <StackPanel Orientation="Horizontal" Spacing="8">
+                  <StackPanel Orientation="Horizontal" Spacing="6">
                     <Button Content="Browse Here"
                             Click="BrowseSelectedStorage_Click"
                             Tag="{Binding SelectedStorageItem.Path}"
+                            Padding="9,4"
+                            FontSize="12"
                             Visibility="{Binding SelectedStorageItem.CanBrowseHere, Converter={StaticResource BoolToVisibilityConverter}}" />
-                    <Button Content="Open in Explorer"
+                    <Button Content="Explorer"
                             Click="OpenPath_Click"
                             Tag="{Binding SelectedStorageItem.Path}"
+                            Padding="9,4"
+                            FontSize="12"
                             IsEnabled="{Binding SelectedStorageItem.CanOpenInExplorer}" />
-                  </StackPanel>
-                  <StackPanel Orientation="Horizontal" Spacing="8">
-                    <Button Content="Copy Path"
+                    <Button Content="Copy"
                             Click="CopyText_Click"
-                            Tag="{Binding SelectedStorageItem.Path}" />
+                            Tag="{Binding SelectedStorageItem.Path}"
+                            Padding="9,4"
+                            FontSize="12" />
+                  </StackPanel>
+                  <StackPanel Orientation="Horizontal" Spacing="6">
                     <Button Content="Empty Folder"
                             Click="ClearFolder_Click"
                             Tag="{Binding SelectedStorageItem.Path}"
+                            Padding="9,4"
+                            FontSize="12"
                             Visibility="{Binding SelectedStorageItem.CanClearFolder, Converter={StaticResource BoolToVisibilityConverter}}" />
                     <Button Content="{Binding SelectedStorageItem.DeleteActionText}"
                             Click="DeleteSelectedStoragePath_Click"
                             Tag="{Binding SelectedStorageItem}"
+                            Padding="9,4"
+                            FontSize="12"
                             Visibility="{Binding SelectedStorageItem.CanDeletePath, Converter={StaticResource BoolToVisibilityConverter}}" />
                   </StackPanel>
                 </StackPanel>
               </Border>
 
               <Border Style="{StaticResource ContextCardStyle}"
-                      Visibility="{Binding HasNoSelectedStorageItem, Converter={StaticResource BoolToVisibilityConverter}}">
-                <StackPanel Spacing="6">
-                  <TextBlock Text="Active folder" Style="{StaticResource ContextCardHeaderStyle}" />
-                  <TextBlock Text="{Binding StorageContextActiveFolderText}"
-                             FontFamily="Consolas"
-                             FontSize="12"
-                             TextWrapping="Wrap"
-                             IsTextSelectionEnabled="True" />
-                  <TextBlock Text="Click any folder, drive entry, or file in the middle pane to inspect its size, priority, and actions here."
-                             FontSize="12"
-                             Opacity="0.72"
-                             TextWrapping="WrapWholeWords" />
+                      Visibility="{Binding HasStorageDriveSummaries, Converter={StaticResource BoolToVisibilityConverter}}">
+                <StackPanel Spacing="8">
+                  <TextBlock Text="Drives &amp; capacity" Style="{StaticResource ContextCardHeaderStyle}" />
+                  <ItemsControl ItemsSource="{Binding StorageDriveSummaries}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:StorageDriveSummaryItem">
+                        <Button Click="BrowseDrive_Click"
+                                Tag="{Binding RootPath}"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
+                                Padding="8,6"
+                                Margin="0,0,0,6"
+                                Background="{ThemeResource SubtleFillColorTransparentBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                CornerRadius="8">
+                          <StackPanel Spacing="4">
+                            <Grid ColumnSpacing="6">
+                              <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                              </Grid.ColumnDefinitions>
+                              <TextBlock Text="{Binding Label}"
+                                         FontSize="12"
+                                         FontWeight="SemiBold"
+                                         TextTrimming="CharacterEllipsis" />
+                              <TextBlock Grid.Column="1"
+                                         Text="{Binding FileSystem}"
+                                         FontFamily="Consolas"
+                                         FontSize="11"
+                                         Opacity="0.68" />
+                            </Grid>
+                            <ProgressBar Value="{Binding UsedPercent}"
+                                         Maximum="100"
+                                         Height="5" />
+                            <TextBlock Text="{Binding CapacityText}"
+                                       FontFamily="Consolas"
+                                       FontSize="11"
+                                       Opacity="0.78"
+                                       TextWrapping="WrapWholeWords" />
+                          </StackPanel>
+                        </Button>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </StackPanel>
+              </Border>
+
+              <Border x:Name="CleanupOptionsCard"
+                      Style="{StaticResource ContextCardStyle}">
+                <StackPanel Spacing="8">
+                  <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <TextBlock Text="Cleanup options" Style="{StaticResource ContextCardHeaderStyle}" />
+                      <ProgressRing Width="13"
+                                    Height="13"
+                                    IsActive="{Binding IsCleanupRefreshing}"
+                                    VerticalAlignment="Center" />
+                    </StackPanel>
+                    <Button Grid.Column="1"
+                            Content="Check again"
+                            Click="RefreshCleanupOptions_Click"
+                            IsEnabled="{Binding CanRefreshCleanupOptions}"
+                            Padding="8,3"
+                            FontSize="11" />
+                  </Grid>
+                  <TextBlock Text="{Binding CleanupSummary}"
+                             TextWrapping="WrapWholeWords"
+                             FontSize="11"
+                             Opacity="0.74" />
+                  <ItemsControl ItemsSource="{Binding CleanupOptions}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="models:CleanupOption">
+                        <Border Padding="8"
+                                Margin="0,0,0,6"
+                                CornerRadius="8"
+                                HorizontalAlignment="Stretch"
+                                Background="{Binding VerdictBackgroundBrush}"
+                                BorderBrush="{Binding VerdictBorderBrush}"
+                                BorderThickness="1">
+                          <StackPanel Spacing="4">
+                            <Grid ColumnSpacing="6">
+                              <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                              </Grid.ColumnDefinitions>
+                              <Border Padding="6,2"
+                                      CornerRadius="5"
+                                      VerticalAlignment="Center"
+                                      Background="{Binding VerdictAccentBrush}">
+                                <TextBlock Text="{Binding VerdictText}"
+                                           Foreground="{Binding VerdictBadgeForegroundBrush}"
+                                           FontSize="10"
+                                           FontWeight="SemiBold" />
+                              </Border>
+                              <TextBlock Grid.Column="1"
+                                         Text="{Binding Title}"
+                                         FontSize="12"
+                                         FontWeight="SemiBold"
+                                         TextTrimming="CharacterEllipsis"
+                                         VerticalAlignment="Center" />
+                              <TextBlock Grid.Column="2"
+                                         Text="{Binding SizeText}"
+                                         FontFamily="Consolas"
+                                         FontSize="11"
+                                         FontWeight="SemiBold"
+                                         VerticalAlignment="Center" />
+                            </Grid>
+                            <TextBlock Text="{Binding Reason}"
+                                       FontSize="11"
+                                       Opacity="0.80"
+                                       TextWrapping="WrapWholeWords" />
+                            <TextBlock Text="{Binding ResultText}"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       TextWrapping="WrapWholeWords" />
+                            <Button Content="{Binding ActionText}"
+                                    Click="RunCleanupOption_Click"
+                                    Tag="{Binding}"
+                                    IsEnabled="{Binding CanRun}"
+                                    Padding="9,3"
+                                    FontSize="11"
+                                    HorizontalAlignment="Left" />
+                          </StackPanel>
+                        </Border>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
                 </StackPanel>
               </Border>
 
               <Border Style="{StaticResource ContextCardStyle}">
                 <StackPanel Spacing="6">
-                  <TextBlock Text="Sizing priority" Style="{StaticResource ContextCardHeaderStyle}" />
+                  <TextBlock Text="Storage breakdown" Style="{StaticResource ContextCardHeaderStyle}" />
+                  <TextBlock Text="{Binding DiskUsageAnalysis}"
+                             FontSize="11"
+                             Opacity="0.78"
+                             TextWrapping="WrapWholeWords"
+                             Visibility="{Binding ShowDiskUsageAnalysisBanner, Converter={StaticResource BoolToVisibilityConverter}}" />
+                  <ItemsControl ItemsSource="{Binding DiskUsageSections}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="models:DiskUsageSection">
+                        <Expander Header="{Binding Title}"
+                                  HorizontalAlignment="Stretch"
+                                  Margin="0,0,0,4"
+                                  IsExpanded="{Binding IsExpanded, Mode=TwoWay}">
+                          <StackPanel x:Name="DiskSectionContent"
+                                      x:Load="{x:Bind IsExpanded, Mode=OneWay}"
+                                      Spacing="6">
+                            <TextBlock Text="{Binding Summary}"
+                                       TextWrapping="WrapWholeWords"
+                                       Opacity="0.74"
+                                       FontSize="11" />
+                            <ItemsRepeater ItemsSource="{Binding Entries}"
+                                           Visibility="{Binding HasEntries, Converter={StaticResource BoolToVisibilityConverter}}">
+                              <ItemsRepeater.ItemTemplate>
+                                <DataTemplate x:DataType="models:DiskUsageEntry">
+                                  <StackPanel Spacing="1" Margin="0,0,0,3">
+                                    <Grid ColumnSpacing="6"
+                                          Padding="4,3"
+                                          Tapped="SelectDiskUsageEntry_Tapped">
+                                      <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                      </Grid.ColumnDefinitions>
+                                      <Button Content="{Binding ExpandGlyph}"
+                                              Click="ToggleDiskEntry_Click"
+                                              Tag="{Binding}"
+                                              Padding="4,0"
+                                              MinWidth="22"
+                                              MinHeight="22"
+                                              FontSize="11"
+                                              VerticalAlignment="Center"
+                                              Visibility="{Binding CanExpand, Converter={StaticResource BoolToVisibilityConverter}}" />
+                                      <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                        <HyperlinkButton Tag="{Binding Path}"
+                                                         Click="BrowseSelectedStorage_Click"
+                                                         IsEnabled="{Binding ExistsOnDisk}"
+                                                         HorizontalAlignment="Left"
+                                                         Padding="0"
+                                                         ToolTipService.ToolTip="{Binding Path}">
+                                          <TextBlock Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis" FontSize="12" />
+                                        </HyperlinkButton>
+                                        <TextBlock Text="{Binding Note}"
+                                                   FontFamily="Consolas"
+                                                   FontSize="10"
+                                                   Opacity="0.66"
+                                                   TextTrimming="CharacterEllipsis" />
+                                      </StackPanel>
+                                      <TextBlock Grid.Column="2"
+                                                 Text="{Binding Usage}"
+                                                 FontFamily="Consolas"
+                                                 FontSize="11"
+                                                 FontWeight="SemiBold"
+                                                 VerticalAlignment="Center" />
+                                    </Grid>
+                                    <ItemsRepeater ItemsSource="{Binding FlatChildren}"
+                                                   Visibility="{Binding IsExpanded, Converter={StaticResource BoolToVisibilityConverter}}">
+                                      <ItemsRepeater.ItemTemplate>
+                                        <DataTemplate x:DataType="models:DiskUsageEntry">
+                                          <Grid Margin="14,0,0,2"
+                                                ColumnSpacing="6"
+                                                Tapped="SelectDiskUsageEntry_Tapped">
+                                            <Grid.ColumnDefinitions>
+                                              <ColumnDefinition Width="*" />
+                                              <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <HyperlinkButton Tag="{Binding Path}"
+                                                             Click="BrowseSelectedStorage_Click"
+                                                             HorizontalAlignment="Left"
+                                                             Padding="0"
+                                                             ToolTipService.ToolTip="{Binding Path}">
+                                              <TextBlock Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis" FontSize="11" />
+                                            </HyperlinkButton>
+                                            <TextBlock Grid.Column="1"
+                                                       Text="{Binding Usage}"
+                                                       FontFamily="Consolas"
+                                                       FontSize="11"
+                                                       Opacity="0.82"
+                                                       VerticalAlignment="Center" />
+                                          </Grid>
+                                        </DataTemplate>
+                                      </ItemsRepeater.ItemTemplate>
+                                    </ItemsRepeater>
+                                  </StackPanel>
+                                </DataTemplate>
+                              </ItemsRepeater.ItemTemplate>
+                            </ItemsRepeater>
+                          </StackPanel>
+                        </Expander>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </StackPanel>
+              </Border>
+
+              <Border Padding="10,8"
+                      CornerRadius="10"
+                      Background="{ThemeResource AccentFillColorSecondaryBrush}"
+                      Visibility="{Binding ShowElevationHint, Converter={StaticResource BoolToVisibilityConverter}}">
+                <StackPanel Spacing="6">
+                  <TextBlock Text="Not running as administrator. Folder sizes use a low-priority walk. Restart as admin to read the NTFS MFT directly."
+                             TextWrapping="WrapWholeWords"
+                             FontSize="11" />
+                  <Button Content="Restart as Admin"
+                          Click="RestartAsAdmin_Click"
+                          Padding="9,4"
+                          FontSize="12"
+                          HorizontalAlignment="Left" />
+                </StackPanel>
+              </Border>
+
+              <Border Style="{StaticResource ContextCardStyle}">
+                <StackPanel Spacing="6">
+                  <TextBlock Text="Scan &amp; admin settings" Style="{StaticResource ContextCardHeaderStyle}" />
+                  <ToggleSwitch Header="Start as administrator"
+                                IsOn="{Binding RunAsAdministrator, Mode=TwoWay}"
+                                OnContent="On (fast NTFS MFT)"
+                                OffContent="Off (folder walk)" />
+                  <TextBlock Text="{Binding ElevationPreferenceText}"
+                             TextWrapping="WrapWholeWords"
+                             FontSize="11"
+                             Opacity="0.72" />
+                  <TextBlock Text="Sizing priority"
+                             FontSize="12"
+                             FontWeight="SemiBold"
+                             Margin="0,4,0,0" />
                   <TextBlock Text="{Binding HotFoldersSummaryText}"
-                             FontSize="12"
-                             Opacity="0.82"
+                             FontSize="11"
+                             Opacity="0.78"
                              TextWrapping="WrapWholeWords" />
                 </StackPanel>
               </Border>
 
-              <Border Style="{StaticResource ContextCardStyle}">
-                <StackPanel Spacing="6">
-                  <TextBlock Text="Largest files scan" Style="{StaticResource ContextCardHeaderStyle}" />
-                  <TextBlock Text="{Binding BiggestFilesScanRoot}"
+              <Border Style="{StaticResource ContextCardStyle}"
+                      Visibility="{Binding IsBulkCleanupAvailable, Converter={StaticResource BoolToVisibilityConverter}}">
+                <StackPanel Spacing="8">
+                  <TextBlock Text="Bulk Cleanup" Style="{StaticResource ContextCardHeaderStyle}" />
+                  <TextBlock Text="{Binding BulkCleanupHeadline}"
+                             TextWrapping="WrapWholeWords"
+                             Opacity="0.74"
+                             FontSize="11" />
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Button Content="{Binding BulkCleanupButtonText}"
+                            Click="BulkCleanup_Click"
+                            IsEnabled="{Binding IsBulkCleanupAvailable}"
+                            Padding="9,4"
+                            FontSize="12" />
+                    <Button Content="Cancel"
+                            Click="CancelBulkCleanup_Click"
+                            IsEnabled="{Binding IsBulkCleanupRunning}"
+                            Padding="9,4"
+                            FontSize="12" />
+                    <ProgressRing Width="14"
+                                  Height="14"
+                                  IsActive="{Binding IsBulkCleanupRunning}"
+                                  VerticalAlignment="Center" />
+                  </StackPanel>
+                  <TextBlock Text="{Binding BulkCleanupStatusText}"
+                             TextWrapping="WrapWholeWords"
                              FontFamily="Consolas"
-                             FontSize="12"
-                             TextWrapping="Wrap"
-                             IsTextSelectionEnabled="True" />
-                  <TextBlock Text="{Binding BiggestFilesStatusText}"
-                             FontSize="12"
-                             TextWrapping="Wrap"
-                             Opacity="0.78" />
+                             FontSize="11"
+                             Opacity="0.80" />
+                  <TextBlock Text="{Binding BulkCleanupAvailabilityText}"
+                             TextWrapping="WrapWholeWords"
+                             FontSize="10"
+                             Opacity="0.62" />
+                  <Expander Header="Cleanup report"
+                            HorizontalAlignment="Stretch"
+                            Visibility="{Binding HasBulkCleanupReport, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <ScrollViewer MaxHeight="200"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Auto">
+                      <TextBlock Text="{Binding BulkCleanupReportText}"
+                                 FontFamily="Consolas"
+                                 FontSize="10"
+                                 TextWrapping="NoWrap"
+                                 IsTextSelectionEnabled="True" />
+                    </ScrollViewer>
+                  </Expander>
                 </StackPanel>
               </Border>
             </StackPanel>
@@ -3238,10 +3347,42 @@
 
               <Border Style="{StaticResource ContextCardStyle}"
                       Visibility="{Binding HasNoSelectedOpenPullRequest, Converter={StaticResource BoolToVisibilityConverter}}">
-                <TextBlock Text="Click any pull request card to inspect reviewers, ticket links, and quick actions."
-                           FontSize="12"
-                           Opacity="0.72"
-                           TextWrapping="WrapWholeWords" />
+                <StackPanel Spacing="8">
+                  <TextBlock Text="Actionable pull requests" Style="{StaticResource ContextCardHeaderStyle}" />
+                  <ItemsControl ItemsSource="{Binding TopActionablePullRequestsPreview}"
+                                Visibility="{Binding HasTopActionablePullRequestsPreview, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="models:OpenPullRequestItem">
+                        <Button Click="SelectPreviewOpenPullRequest_Click"
+                                Tag="{Binding}"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
+                                Padding="8,6"
+                                Margin="0,0,0,4"
+                                Background="Transparent"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                CornerRadius="6">
+                          <StackPanel Spacing="2">
+                            <Grid ColumnSpacing="6">
+                              <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                              </Grid.ColumnDefinitions>
+                              <TextBlock Text="{Binding Reference}" FontFamily="Consolas" FontSize="11" Opacity="0.78" />
+                              <TextBlock Grid.Column="1" Text="{Binding ReviewBadgeText}" FontSize="10" FontWeight="SemiBold" />
+                            </Grid>
+                            <TextBlock Text="{Binding Title}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                          </StackPanel>
+                        </Button>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                  <TextBlock Text="Click any pull request to inspect reviewers, ticket links, and quick actions."
+                             FontSize="11"
+                             Opacity="0.70"
+                             TextWrapping="WrapWholeWords" />
+                </StackPanel>
               </Border>
             </StackPanel>
           </ScrollViewer>
@@ -3336,10 +3477,42 @@
 
               <Border Style="{StaticResource ContextCardStyle}"
                       Visibility="{Binding HasNoSelectedWorktree, Converter={StaticResource BoolToVisibilityConverter}}">
-                <TextBlock Text="Click any worktree card to inspect git status, safety checks, and quick removal actions."
-                           FontSize="12"
-                           Opacity="0.72"
-                           TextWrapping="WrapWholeWords" />
+                <StackPanel Spacing="8">
+                  <TextBlock Text="Largest worktrees" Style="{StaticResource ContextCardHeaderStyle}" />
+                  <ItemsControl ItemsSource="{Binding TopWorktreesPreview}"
+                                Visibility="{Binding HasTopWorktreesPreview, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="models:WorktreeItem">
+                        <Button Click="SelectPreviewWorktree_Click"
+                                Tag="{Binding}"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
+                                Padding="8,6"
+                                Margin="0,0,0,4"
+                                Background="Transparent"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                CornerRadius="6">
+                          <Grid ColumnSpacing="6">
+                            <Grid.ColumnDefinitions>
+                              <ColumnDefinition Width="*" />
+                              <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel>
+                              <TextBlock Text="{Binding BranchDisplay}" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                              <TextBlock Text="{Binding RepositoryName}" FontFamily="Consolas" FontSize="11" Opacity="0.72" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                            <TextBlock Grid.Column="1" Text="{Binding SizeDisplay}" FontFamily="Consolas" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+                          </Grid>
+                        </Button>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                  <TextBlock Text="Click any worktree to inspect git status, safety checks, and quick removal actions."
+                             FontSize="11"
+                             Opacity="0.70"
+                             TextWrapping="WrapWholeWords" />
+                </StackPanel>
               </Border>
             </StackPanel>
           </ScrollViewer>
@@ -3424,10 +3597,42 @@
 
               <Border Style="{StaticResource ContextCardStyle}"
                       Visibility="{Binding HasNoSelectedProject, Converter={StaticResource BoolToVisibilityConverter}}">
-                <TextBlock Text="Click any project card to inspect build output folders, dependency sizes, and quick clean actions."
-                           FontSize="12"
-                           Opacity="0.72"
-                           TextWrapping="WrapWholeWords" />
+                <StackPanel Spacing="8">
+                  <TextBlock Text="Largest cleanable projects" Style="{StaticResource ContextCardHeaderStyle}" />
+                  <ItemsControl ItemsSource="{Binding TopCleanableProjectsPreview}"
+                                Visibility="{Binding HasTopCleanableProjectsPreview, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="models:ProjectCleanItem">
+                        <Button Click="SelectPreviewProject_Click"
+                                Tag="{Binding}"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
+                                Padding="8,6"
+                                Margin="0,0,0,4"
+                                Background="Transparent"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                CornerRadius="6">
+                          <Grid ColumnSpacing="6">
+                            <Grid.ColumnDefinitions>
+                              <ColumnDefinition Width="*" />
+                              <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel>
+                              <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                              <TextBlock Text="{Binding EcosystemLabel}" FontFamily="Consolas" FontSize="11" Opacity="0.72" />
+                            </StackPanel>
+                            <TextBlock Grid.Column="1" Text="{Binding SizeDisplay}" FontFamily="Consolas" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+                          </Grid>
+                        </Button>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                  <TextBlock Text="Click any project to inspect build output folders, dependency sizes, and quick clean actions."
+                             FontSize="11"
+                             Opacity="0.70"
+                             TextWrapping="WrapWholeWords" />
+                </StackPanel>
               </Border>
             </StackPanel>
           </ScrollViewer>

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Enumeration;
 using System.Runtime.InteropServices;
+using DevTools.Services.BiggestFiles;
 using Microsoft.Win32.SafeHandles;
 
 namespace DevTools.Services.FolderSizes;
@@ -103,12 +104,16 @@ public sealed class ParallelFolderWalker
         var queuedStreamBatches = 0;
         long filesSeen = 0;
         List<CompletedFolderSize>? completedFolders = progress is null ? null : [];
+        var biggestFiles = progress is not null ? new TopNAccumulator<FileSizeHit>(100) : null;
         queue.Add(new WalkJob(startNode, fullRoot, Priority: FolderPriorityTier.High), FolderPriorityTier.High);
 
         var workers = workerCount is int requested
             ? Math.Clamp(requested, 1, 16)
             : resources.WalkWorkerCount(ScanResources.ReadSeekPenalty(volumeRoot), prioritize, volumeShare);
-        var shareStreamJobs = allocationIndex is not null && workers > 1;
+        // Full-volume background walks skip per-file OpenFileById named-stream probes (which otherwise open
+        // every file handle on multi-million-file drives and turn a fallback scan into an hour-long crawl).
+        var probeNamedStreams = !fullVolume || prioritize;
+        var shareStreamJobs = probeNamedStreams && allocationIndex is not null && workers > 1;
         // A priority walk can reuse the scan thread when it does not report progress.
         var scanThreadWorks = prioritize && progress is null;
         var dedicatedWorkers = workers - (scanThreadWorks ? 1 : 0);
@@ -319,7 +324,11 @@ public sealed class ParallelFolderWalker
                 folders = builder.FolderCount;
             }
 
-            if (!completedOnly || ready.Length > 0 || subfolders.Length > 0)
+            var biggestSnapshot = biggestFiles is { Count: > 0 }
+                ? biggestFiles.Snapshot().Select(static item => item.Item).ToArray()
+                : null;
+
+            if (!completedOnly || ready.Length > 0 || subfolders.Length > 0 || biggestSnapshot is { Length: > 0 })
             {
                 var files = Interlocked.Read(ref filesSeen);
                 var phase = measureAllocation ? "Measuring allocation" : "Measuring logical sizes";
@@ -327,6 +336,7 @@ public sealed class ParallelFolderWalker
                     driveRoot, EngineName, $"{phase}: {files:N0} files in {folders:N0} folders so far.",
                     files, stopwatch.Elapsed)
                 {
+                    BiggestFilesSoFar = biggestSnapshot,
                     CompletedFolders = ready,
                     LiveSubfolders = subfolders,
                     LiveWalk = logicalSubfolders
@@ -341,7 +351,7 @@ public sealed class ParallelFolderWalker
                 using var workerErrorMode = WindowsVolumePaths.SuppressCriticalErrors();
                 var directoryReader = OperatingSystem.IsWindows()
                     ? new DirectoryAllocationReader(allocationIndex, allocationUnitBytes, workers, prioritize,
-                        measureAllocation: trackAllocation)
+                        measureAllocation: trackAllocation, biggestFiles: biggestFiles, probeNamedStreams: probeNamedStreams)
                     : null;
                 var subfolders = new List<string>();
                 FolderBranch? currentBranch = null;
@@ -403,7 +413,7 @@ public sealed class ParallelFolderWalker
                             out bytes, out allocatedBytes, out files, out incompleteAllocation))
                     {
                         var pathAllocation = trackAllocationWithoutFileIds ? directoryReader : null;
-                        var fallback = ReadManagedDirectory(path, subfolders, options, pathAllocation, scanToken);
+                        var fallback = ReadManagedDirectory(path, subfolders, options, pathAllocation, scanToken, biggestFiles);
                         (bytes, files, incomplete) = (fallback.LogicalBytes, fallback.Files, fallback.Incomplete);
                         if (pathAllocation is not null)
                         {
@@ -511,7 +521,8 @@ public sealed class ParallelFolderWalker
 
     internal static (long LogicalBytes, long Files, long AllocatedBytes, bool Incomplete, bool IncompleteAllocation)
         ReadManagedDirectory(string path, List<string> subfolders, EnumerationOptions options,
-            DirectoryAllocationReader? pathAllocation, CancellationToken cancellationToken)
+            DirectoryAllocationReader? pathAllocation, CancellationToken cancellationToken,
+            TopNAccumulator<FileSizeHit>? biggestFiles = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         subfolders.Clear();
@@ -534,9 +545,16 @@ public sealed class ParallelFolderWalker
             }
 
             var includeFileNames = pathAllocation is not null;
-            var entries = new FileSystemEnumerable<(string? Name, bool IsDirectory, long Length, bool ReparsePoint)>(path,
-                (ref FileSystemEntry entry) => (includeFileNames || entry.IsDirectory ? entry.FileName.ToString() : null,
-                    entry.IsDirectory, entry.Length, (entry.Attributes & System.IO.FileAttributes.ReparsePoint) != 0),
+            var entries = new FileSystemEnumerable<(string? Name, bool IsDirectory, long Length, bool ReparsePoint, DateTimeOffset LastWriteUtc)>(path,
+                (ref FileSystemEntry entry) =>
+                {
+                    var isDir = entry.IsDirectory;
+                    var length = entry.Length;
+                    var needName = includeFileNames || isDir || (biggestFiles is not null && length > biggestFiles.Threshold);
+                    return (needName ? entry.FileName.ToString() : null,
+                        isDir, length, (entry.Attributes & System.IO.FileAttributes.ReparsePoint) != 0,
+                        needName && !isDir ? entry.LastWriteTimeUtc : default);
+                },
                 options);
             foreach (var entry in entries)
             {
@@ -557,6 +575,7 @@ public sealed class ParallelFolderWalker
 
                 bytes += entry.Length;
                 files++;
+                long? entryAllocation = null;
                 if (pathAllocation is not null)
                 {
                     if (entry.ReparsePoint || !pathAllocation.TryReadPathAllocation(Path.Combine(path, entry.Name!),
@@ -567,7 +586,15 @@ public sealed class ParallelFolderWalker
                     else
                     {
                         allocatedBytes += allocation;
+                        entryAllocation = allocation;
                     }
+                }
+
+                if (biggestFiles is not null && entry.Name is not null && entry.Length > biggestFiles.Threshold)
+                {
+                    var fullFilePath = Path.Combine(path, entry.Name);
+                    var modified = entry.LastWriteUtc != default ? (DateTimeOffset?)entry.LastWriteUtc : null;
+                    biggestFiles.TryAdd(entry.Length, new FileSizeHit(fullFilePath, entry.Length, entryAllocation ?? entry.Length, modified));
                 }
             }
 

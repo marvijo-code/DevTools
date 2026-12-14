@@ -22,6 +22,25 @@ public partial class App : Application
         _startupSettingsRead = Task.Run(MainViewModel.ReadSettings);
         try { ShellIdentity.ConfigureProcess(); }
         catch (Exception ex) { AppLog.Error("Setting Windows app identity failed.", ex); }
+        this.UnhandledException += (_, e) =>
+        {
+            AppLog.Crash($"Unhandled WinUI exception: {e.Message}", e.Exception);
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            if (e.ExceptionObject is Exception ex)
+            {
+                AppLog.Crash("Unhandled AppDomain exception.", ex);
+            }
+            else
+            {
+                AppLog.Crash($"Unhandled AppDomain non-exception: {e.ExceptionObject}");
+            }
+        };
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            AppLog.Crash("Unobserved task exception.", e.Exception);
+        };
         this.InitializeComponent();
         AppLog.Info("App constructed.");
     }

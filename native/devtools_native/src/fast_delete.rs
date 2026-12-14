@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -48,9 +48,9 @@ fn pick_worker_count(requested: usize, active_ops: usize) -> usize {
     }
     let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
     if active_ops <= 1 {
-        cores.clamp(6, 12)
+        cores.clamp(8, 16)
     } else {
-        (cores / 2).clamp(4, 6)
+        (cores / 2).clamp(4, 8)
     }
 }
 
@@ -178,8 +178,18 @@ unsafe fn unlink_reparse_dir_relative(parent_handle: HANDLE, name: &[u16]) -> Re
         Status: 0,
         Information: 0,
     };
-    let opts = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT;
-    let st = NtOpenFile(&mut handle, DELETE, &mut oa, &mut iosb, FILE_SHARE_ALL, opts);
+    let base_opts = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
+    let mut st = NtOpenFile(&mut handle, DELETE, &mut oa, &mut iosb, FILE_SHARE_ALL, base_opts);
+    if st == STATUS_ACCESS_DENIED {
+        st = NtOpenFile(
+            &mut handle,
+            DELETE,
+            &mut oa,
+            &mut iosb,
+            FILE_SHARE_ALL,
+            base_opts | FILE_OPEN_FOR_BACKUP_INTENT,
+        );
+    }
     if st < 0 {
         if is_already_gone_status(st) {
             return Ok(());
@@ -273,6 +283,7 @@ struct RootState {
     results_len: usize,
     progress_cb: Option<BatchDeleteProgressCb>,
     user_data: usize,
+    queue_notify: OnceLock<Arc<WorkQueue>>,
 }
 
 impl RootState {
@@ -308,6 +319,9 @@ impl RootState {
             unsafe {
                 cb(self.index as u32, &res as *const FastDeleteResult, self.user_data as *mut c_void);
             }
+        }
+        if let Some(q) = self.queue_notify.get() {
+            q.on_root_finished();
         }
     }
 }
@@ -408,44 +422,118 @@ enum WorkItem {
     },
 }
 
+struct QueueInner {
+    deque: VecDeque<WorkItem>,
+    pending_roots: VecDeque<Arc<DirNode>>,
+}
+
 struct WorkQueue {
-    items: Mutex<VecDeque<WorkItem>>,
+    inner: Mutex<QueueInner>,
     cv: Condvar,
+    queued_approx: AtomicUsize,
     active: AtomicUsize,
+    in_flight_roots: AtomicUsize,
+    workers: usize,
     closed: AtomicBool,
 }
 
 impl WorkQueue {
-    fn new(initial: VecDeque<WorkItem>) -> Self {
-        let len = initial.len();
+    fn new(mut roots: VecDeque<Arc<DirNode>>, workers: usize) -> Self {
+        let total = roots.len();
+        let mut deque = VecDeque::with_capacity(64);
+        let (initial_queued, initial_in_flight) = if let Some(first) = roots.pop_front() {
+            deque.push_back(WorkItem::OpenDir(first));
+            (1, 1)
+        } else {
+            (0, 0)
+        };
         Self {
-            items: Mutex::new(initial),
+            inner: Mutex::new(QueueInner {
+                deque,
+                pending_roots: roots,
+            }),
             cv: Condvar::new(),
-            active: AtomicUsize::new(len),
-            closed: AtomicBool::new(len == 0),
+            queued_approx: AtomicUsize::new(initial_queued),
+            active: AtomicUsize::new(total),
+            in_flight_roots: AtomicUsize::new(initial_in_flight),
+            workers,
+            closed: AtomicBool::new(total == 0),
         }
     }
 
-    fn push_batch(&self, mut batch: Vec<WorkItem>) {
+    fn on_root_finished(&self) {
+        let mut prev = self.in_flight_roots.load(Ordering::Acquire);
+        while prev > 0 {
+            match self.in_flight_roots.compare_exchange_weak(
+                prev,
+                prev - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+        if prev <= 2 {
+            let _guard = self.inner.lock().unwrap();
+            self.cv.notify_all();
+        }
+    }
+
+    #[inline]
+    fn is_low(&self, threshold: usize) -> bool {
+        self.queued_approx.load(Ordering::Relaxed) < threshold
+    }
+
+    #[inline]
+    fn reserve_active(&self, count: usize) {
+        if count > 0 {
+            self.active.fetch_add(count, Ordering::AcqRel);
+        }
+    }
+
+    fn push_shared_already_active(&self, mut batch: Vec<WorkItem>) {
         if batch.is_empty() {
             return;
         }
-        self.active.fetch_add(batch.len(), Ordering::AcqRel);
-        let mut guard = self.items.lock().unwrap();
+        let n = batch.len();
+        let mut guard = self.inner.lock().unwrap();
         for item in batch.drain(..) {
-            guard.push_back(item);
+            guard.deque.push_back(item);
         }
-        self.cv.notify_all();
+        self.queued_approx.store(guard.deque.len(), Ordering::Relaxed);
+        if n == 1 {
+            self.cv.notify_one();
+        } else {
+            self.cv.notify_all();
+        }
     }
 
     fn pop(&self, cancel: &AtomicBool) -> Option<WorkItem> {
-        let mut guard = self.items.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            if let Some(item) = guard.pop_back() {
+            if let Some(item) = guard.deque.pop_back() {
+                self.queued_approx.store(guard.deque.len(), Ordering::Relaxed);
                 return Some(item);
+            }
+            // Strict root-focused scheduling: blast Root #1 to completion first so the UI removes
+            // rows and reclaims disk space immediately. Only pull the next root when:
+            // - zero roots are currently in flight, OR
+            // - at most 1 root is in flight AND its remaining work is down to a small tail (< workers/2).
+            let pending_count = guard.pending_roots.len();
+            if pending_count > 0 {
+                let in_flight = self.in_flight_roots.load(Ordering::Acquire);
+                let live_items_in_flight = self.active.load(Ordering::Acquire).saturating_sub(pending_count);
+                let tail_threshold = (self.workers / 2).max(2);
+                if in_flight == 0 || (in_flight < 2 && live_items_in_flight <= tail_threshold) {
+                    if let Some(next_root) = guard.pending_roots.pop_front() {
+                        self.in_flight_roots.fetch_add(1, Ordering::AcqRel);
+                        return Some(WorkItem::OpenDir(next_root));
+                    }
+                }
             }
             if self.closed.load(Ordering::Acquire) || self.active.load(Ordering::Acquire) == 0 {
                 self.closed.store(true, Ordering::Release);
@@ -458,9 +546,31 @@ impl WorkQueue {
 
     fn complete_one(&self) {
         if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _guard = self.items.lock().unwrap();
+            let _guard = self.inner.lock().unwrap();
             self.closed.store(true, Ordering::Release);
             self.cv.notify_all();
+        }
+    }
+
+    fn drain_canceled(&self) {
+        let (items, roots): (Vec<WorkItem>, Vec<Arc<DirNode>>) = {
+            let mut guard = self.inner.lock().unwrap();
+            let items: Vec<_> = guard.deque.drain(..).collect();
+            let roots: Vec<_> = guard.pending_roots.drain(..).collect();
+            self.queued_approx.store(0, Ordering::Relaxed);
+            self.closed.store(true, Ordering::Release);
+            self.cv.notify_all();
+            (items, roots)
+        };
+        for item in items {
+            match item {
+                WorkItem::OpenDir(dir) => dir.complete_child(true),
+                WorkItem::SubDir { parent, .. } => parent.complete_child(true),
+                WorkItem::FileShard { dir, .. } => dir.complete_child(true),
+            }
+        }
+        for root in roots {
+            root.complete_child(true);
         }
     }
 }
@@ -581,10 +691,57 @@ fn open_root_dir_node(
     }))
 }
 
+fn dispatch_subdirs(
+    dir: &Arc<DirNode>,
+    subdirs: &mut Vec<Vec<u16>>,
+    local_stack: &mut Vec<WorkItem>,
+    share_buf: &mut Vec<WorkItem>,
+    queue: &WorkQueue,
+    workers: usize,
+) {
+    if subdirs.is_empty() {
+        return;
+    }
+    let count = subdirs.len();
+    dir.remaining_children.fetch_add(count, Ordering::AcqRel);
+    queue.reserve_active(count);
+
+    for name in subdirs.drain(..) {
+        local_stack.push(WorkItem::SubDir {
+            parent: Arc::clone(dir),
+            name,
+        });
+    }
+
+    let low_threshold = workers.saturating_mul(2).max(4);
+    if local_stack.len() >= 2 && queue.is_low(low_threshold) {
+        let share = if queue.is_low(workers) {
+            local_stack.len() - 1
+        } else {
+            (local_stack.len() / 2).max(1)
+        };
+        share_buf.clear();
+        for _ in 0..share {
+            if let Some(w) = local_stack.pop() {
+                share_buf.push(w);
+            }
+        }
+        if !share_buf.is_empty() {
+            queue.push_shared_already_active(std::mem::take(share_buf));
+        }
+    }
+}
+
 fn process_dir_node(
     dir: &Arc<DirNode>,
     query_buf: &mut [u8],
+    wide_arena: &mut Vec<u16>,
+    file_spans: &mut Vec<(usize, usize, u64)>,
+    subdirs: &mut Vec<Vec<u16>>,
+    local_stack: &mut Vec<WorkItem>,
+    share_buf: &mut Vec<WorkItem>,
     queue: &WorkQueue,
+    workers: usize,
     is_canceled: &impl Fn() -> bool,
 ) {
     let dir_handle = dir.raw_handle();
@@ -593,8 +750,9 @@ fn process_dir_node(
         return;
     }
 
-    let mut subdirs: Vec<Vec<u16>> = Vec::new();
-    let mut files: Vec<(Vec<u16>, u64)> = Vec::new();
+    wide_arena.clear();
+    file_spans.clear();
+    subdirs.clear();
     let mut has_large_file = false;
     let mut local_files: u64 = 0;
     let mut local_dirs: u64 = 0;
@@ -602,6 +760,8 @@ fn process_dir_node(
     let mut local_skipped: u64 = 0;
     let mut local_err: DWORD = 0;
 
+    // Complete NtQueryDirectoryFile enumeration BEFORE unlinking/dispatching children so we never
+    // contend with FILE_SYNCHRONOUS_IO_NONALERT's FILE_OBJECT lock or NTFS dir-index churn.
     let mut restart: u8 = 1;
     loop {
         if is_canceled() {
@@ -675,7 +835,9 @@ fn process_dir_node(
                     if size >= LARGE_FILE_SORT_THRESHOLD {
                         has_large_file = true;
                     }
-                    files.push((name.to_vec(), size));
+                    let start = wide_arena.len();
+                    wide_arena.extend_from_slice(name);
+                    file_spans.push((start, name_len, size));
                 }
             }
 
@@ -686,67 +848,57 @@ fn process_dir_node(
         }
     }
 
-    let canceled = is_canceled();
-    if !canceled {
-        if has_large_file && files.len() > 16 {
-            files.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        }
-
-        let mut to_push: Vec<WorkItem> = Vec::new();
+    if !is_canceled() {
+        // Dispatch discovered subdirectories first so idle workers stay saturated immediately.
         if !subdirs.is_empty() {
-            dir.remaining_children.fetch_add(subdirs.len(), Ordering::AcqRel);
-            for name in subdirs {
-                to_push.push(WorkItem::SubDir {
-                    parent: Arc::clone(dir),
-                    name,
-                });
-            }
+            dispatch_subdirs(dir, subdirs, local_stack, share_buf, queue, workers);
         }
 
-        let mut inline_files: Vec<(Vec<u16>, u64)> = Vec::new();
-        if !files.is_empty() {
-            if files.len() <= FILE_SHARD_THRESHOLD {
-                inline_files = files;
+        if !file_spans.is_empty() {
+            if has_large_file && file_spans.len() > 16 {
+                file_spans.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+            }
+
+            // Delete up to FILE_SHARD_THRESHOLD files directly inline from our reusable wide_arena
+            // (zero per-file Vec<u16> heap allocation!).
+            let inline_count = if file_spans.len() <= FILE_SHARD_THRESHOLD {
+                file_spans.len()
             } else {
-                let mut chunks: Vec<Vec<(Vec<u16>, u64)>> = Vec::new();
-                let mut iter = files.into_iter();
-                loop {
-                    let chunk: Vec<_> = iter.by_ref().take(FILE_SHARD_CHUNK_SIZE).collect();
-                    if chunk.is_empty() {
-                        break;
+                let tail = &file_spans[FILE_SHARD_CHUNK_SIZE..];
+                let mut shards: Vec<WorkItem> = Vec::with_capacity((tail.len() + FILE_SHARD_CHUNK_SIZE - 1) / FILE_SHARD_CHUNK_SIZE);
+                for slice in tail.chunks(FILE_SHARD_CHUNK_SIZE) {
+                    let mut owned = Vec::with_capacity(slice.len());
+                    for &(start, len, size) in slice {
+                        owned.push((wide_arena[start..start + len].to_vec(), size));
                     }
-                    chunks.push(chunk);
+                    shards.push(WorkItem::FileShard {
+                        dir: Arc::clone(dir),
+                        files: owned,
+                    });
                 }
-                inline_files = chunks.remove(0);
-                if !chunks.is_empty() {
-                    dir.remaining_children.fetch_add(chunks.len(), Ordering::AcqRel);
-                    for chunk in chunks {
-                        to_push.push(WorkItem::FileShard {
-                            dir: Arc::clone(dir),
-                            files: chunk,
-                        });
+                if !shards.is_empty() {
+                    dir.remaining_children.fetch_add(shards.len(), Ordering::AcqRel);
+                    queue.reserve_active(shards.len());
+                    queue.push_shared_already_active(shards);
+                }
+                FILE_SHARD_CHUNK_SIZE
+            };
+
+            for &(start, len, size) in &file_spans[..inline_count] {
+                if is_canceled() {
+                    break;
+                }
+                let name = &wide_arena[start..start + len];
+                match unsafe { delete_file_relative(dir_handle, name) } {
+                    Ok(()) => {
+                        local_files += 1;
+                        local_bytes += size;
                     }
-                }
-            }
-        }
-
-        if !to_push.is_empty() {
-            queue.push_batch(to_push);
-        }
-
-        for (name, size) in inline_files {
-            if is_canceled() {
-                break;
-            }
-            match unsafe { delete_file_relative(dir_handle, &name) } {
-                Ok(()) => {
-                    local_files += 1;
-                    local_bytes += size;
-                }
-                Err(err) => {
-                    local_skipped += 1;
-                    if local_err == 0 {
-                        local_err = err;
+                    Err(err) => {
+                        local_skipped += 1;
+                        if local_err == 0 {
+                            local_err = err;
+                        }
                     }
                 }
             }
@@ -773,15 +925,26 @@ fn process_dir_node(
 }
 
 fn run_delete_pool(
-    initial_items: VecDeque<WorkItem>,
+    roots: VecDeque<Arc<DirNode>>,
     workers: usize,
     cancel_flag: Option<&AtomicBool>,
 ) {
-    if initial_items.is_empty() {
+    if roots.is_empty() {
         return;
     }
 
-    let queue = Arc::new(WorkQueue::new(initial_items));
+    let queue = Arc::new(WorkQueue::new(roots, workers));
+    {
+        let guard = queue.inner.lock().unwrap();
+        for item in &guard.deque {
+            if let WorkItem::OpenDir(ref dir) = item {
+                let _ = dir.root.queue_notify.set(Arc::clone(&queue));
+            }
+        }
+        for dir in &guard.pending_roots {
+            let _ = dir.root.queue_notify.set(Arc::clone(&queue));
+        }
+    }
     let local_cancel = Arc::new(AtomicBool::new(false));
     let ext_cancel_ptr = cancel_flag.map(|c| c as *const AtomicBool as usize).unwrap_or(0);
 
@@ -791,6 +954,12 @@ fn run_delete_pool(
             let cancel = Arc::clone(&local_cancel);
             s.spawn(move || {
                 let mut query_buf = vec![0u8; DIR_QUERY_BUF_SIZE];
+                let mut wide_arena: Vec<u16> = Vec::with_capacity(4096);
+                let mut file_spans: Vec<(usize, usize, u64)> = Vec::with_capacity(256);
+                let mut subdirs: Vec<Vec<u16>> = Vec::with_capacity(32);
+                let mut local_stack: Vec<WorkItem> = Vec::with_capacity(64);
+                let mut share_buf: Vec<WorkItem> = Vec::with_capacity(32);
+
                 let is_canceled = || -> bool {
                     if cancel.load(Ordering::Relaxed) {
                         return true;
@@ -805,7 +974,19 @@ fn run_delete_pool(
                     false
                 };
 
-                while let Some(item) = queue.pop(&cancel) {
+                loop {
+                    let next_item = if is_canceled() {
+                        None
+                    } else if let Some(item) = local_stack.pop() {
+                        Some(item)
+                    } else {
+                        queue.pop(&cancel)
+                    };
+
+                    let Some(item) = next_item else {
+                        break;
+                    };
+
                     if is_canceled() {
                         match item {
                             WorkItem::OpenDir(dir) => dir.complete_child(true),
@@ -818,7 +999,18 @@ fn run_delete_pool(
 
                     match item {
                         WorkItem::OpenDir(dir) => {
-                            process_dir_node(&dir, &mut query_buf, &queue, &is_canceled);
+                            process_dir_node(
+                                &dir,
+                                &mut query_buf,
+                                &mut wide_arena,
+                                &mut file_spans,
+                                &mut subdirs,
+                                &mut local_stack,
+                                &mut share_buf,
+                                &queue,
+                                workers,
+                                &is_canceled,
+                            );
                         }
                         WorkItem::SubDir { parent, name } => {
                             let parent_handle = parent.raw_handle();
@@ -841,25 +1033,36 @@ fn run_delete_pool(
                                 SecurityDescriptor: std::ptr::null_mut(),
                                 SecurityQualityOfService: std::ptr::null_mut(),
                             };
-                            let opts = FILE_DIRECTORY_FILE
+                            let base_opts = FILE_DIRECTORY_FILE
                                 | FILE_SYNCHRONOUS_IO_NONALERT
-                                | FILE_OPEN_REPARSE_POINT
-                                | FILE_OPEN_FOR_BACKUP_INTENT;
+                                | FILE_OPEN_REPARSE_POINT;
                             let mut sub_handle: HANDLE = std::ptr::null_mut();
                             let mut iosb = IO_STATUS_BLOCK {
                                 Status: 0,
                                 Information: 0,
                             };
-                            let st = unsafe {
+                            let mut st = unsafe {
                                 NtOpenFile(
                                     &mut sub_handle,
                                     FILE_LIST_DIRECTORY | DELETE | SYNCHRONIZE,
                                     &mut oa,
                                     &mut iosb,
                                     FILE_SHARE_ALL,
-                                    opts,
+                                    base_opts,
                                 )
                             };
+                            if st == STATUS_ACCESS_DENIED {
+                                st = unsafe {
+                                    NtOpenFile(
+                                        &mut sub_handle,
+                                        FILE_LIST_DIRECTORY | DELETE | SYNCHRONIZE,
+                                        &mut oa,
+                                        &mut iosb,
+                                        FILE_SHARE_ALL,
+                                        base_opts | FILE_OPEN_FOR_BACKUP_INTENT,
+                                    )
+                                };
+                            }
                             if st >= 0 {
                                 let sub_node = Arc::new(DirNode {
                                     handle: AtomicUsize::new(sub_handle as usize),
@@ -869,7 +1072,18 @@ fn run_delete_pool(
                                     delete_on_finish: true,
                                     is_root_dir: false,
                                 });
-                                process_dir_node(&sub_node, &mut query_buf, &queue, &is_canceled);
+                                process_dir_node(
+                                    &sub_node,
+                                    &mut query_buf,
+                                    &mut wide_arena,
+                                    &mut file_spans,
+                                    &mut subdirs,
+                                    &mut local_stack,
+                                    &mut share_buf,
+                                    &queue,
+                                    workers,
+                                    &is_canceled,
+                                );
                             } else {
                                 if !is_already_gone_status(st) {
                                     parent.root.skipped.fetch_add(1, Ordering::Relaxed);
@@ -921,9 +1135,24 @@ fn run_delete_pool(
 
                     queue.complete_one();
                 }
+
+                while let Some(item) = local_stack.pop() {
+                    match item {
+                        WorkItem::OpenDir(dir) => dir.complete_child(true),
+                        WorkItem::SubDir { parent, .. } => parent.complete_child(true),
+                        WorkItem::FileShard { dir, .. } => dir.complete_child(true),
+                    }
+                    queue.complete_one();
+                }
             });
         }
     });
+
+    if local_cancel.load(Ordering::Relaxed)
+        || cancel_flag.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false)
+    {
+        queue.drain_canceled();
+    }
 }
 
 /// Deletes a file, directory junction, or entire directory tree using an NT-native multi-threaded
@@ -949,6 +1178,7 @@ pub fn fast_delete(
         results_len: 0,
         progress_cb: None,
         user_data: 0,
+        queue_notify: OnceLock::new(),
     });
 
     let Some(root_node) = open_root_dir_node(path_utf16, keep_root, Arc::clone(&root_state)) else {
@@ -956,9 +1186,9 @@ pub fn fast_delete(
     };
 
     let workers = pick_worker_count(worker_count, active_ops);
-    let mut initial = VecDeque::with_capacity(1);
-    initial.push_back(WorkItem::OpenDir(root_node));
-    run_delete_pool(initial, workers, cancel_flag);
+    let mut roots = VecDeque::with_capacity(1);
+    roots.push_back(root_node);
+    run_delete_pool(roots, workers, cancel_flag);
 
     root_state.mark_finished();
     root_state.snapshot()
@@ -1003,6 +1233,7 @@ pub fn fast_delete_batch(
             results_len: count,
             progress_cb,
             user_data: user_data_addr,
+            queue_notify: OnceLock::new(),
         });
         root_states.push(Arc::clone(&state));
 
@@ -1025,11 +1256,8 @@ pub fn fast_delete_batch(
 
     if !open_nodes.is_empty() {
         let workers = pick_worker_count(worker_count, active_ops);
-        let mut initial = VecDeque::with_capacity(open_nodes.len());
-        for node in open_nodes.into_iter().rev() {
-            initial.push_back(WorkItem::OpenDir(node));
-        }
-        run_delete_pool(initial, workers, cancel_flag);
+        let roots: VecDeque<Arc<DirNode>> = open_nodes.into_iter().collect();
+        run_delete_pool(roots, workers, cancel_flag);
     }
 
     for state in &root_states {

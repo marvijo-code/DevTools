@@ -857,7 +857,7 @@ pub fn fast_measure_dirs_batch(
 
     let workers = if worker_count == 0 {
         let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-        cores.clamp(4, 8)
+        cores.clamp(8, 24)
     } else {
         worker_count.clamp(1, 32)
     };
@@ -1473,44 +1473,203 @@ fn parse_gitignore_lines(content: &str, base_dir: &str, out: &mut Vec<IgnoreRule
     }
 }
 
+#[cfg(test)]
 fn is_path_ignored(rel_lower: &str, is_dir: bool, rules: &[IgnoreRule]) -> bool {
     let basename = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
 
     // Reverse scan: last matching rule wins, so the first match from the end is the final verdict!
     for rule in rules.iter().rev() {
-        if rule.dir_only && !is_dir {
-            continue;
-        }
-
-        let sub_path = if rule.base_dir.is_empty() {
-            rel_lower
-        } else if let Some(rest) = rel_lower.strip_prefix(&rule.base_dir) {
-            if let Some(after_slash) = rest.strip_prefix('/') {
-                after_slash
-            } else {
-                continue;
-            }
-        } else {
-            continue;
-        };
-
-        let matched = if rule.anchored {
-            if rule.is_literal {
-                sub_path == rule.pattern
-            } else {
-                glob_match_path_presplit(&rule.segments, sub_path)
-            }
-        } else if rule.is_literal {
-            basename == rule.pattern
-        } else {
-            glob_match_segment(&rule.pattern, basename)
-        };
-
-        if matched {
+        if rule_matches(rule, rel_lower, basename, is_dir) {
             return !rule.negated;
         }
     }
     false
+}
+
+#[inline]
+fn rule_matches(rule: &IgnoreRule, rel_lower: &str, basename: &str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir {
+        return false;
+    }
+
+    let sub_path = if rule.base_dir.is_empty() {
+        rel_lower
+    } else if let Some(rest) = rel_lower.strip_prefix(&rule.base_dir) {
+        if let Some(after_slash) = rest.strip_prefix('/') {
+            after_slash
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+
+    if rule.anchored {
+        if rule.is_literal {
+            sub_path == rule.pattern
+        } else {
+            glob_match_path_presplit(&rule.segments, sub_path)
+        }
+    } else if rule.is_literal {
+        basename == rule.pattern
+    } else {
+        glob_match_segment(&rule.pattern, basename)
+    }
+}
+
+enum IgnoreRollbackKind {
+    Literal(String),
+    Ext(String),
+}
+
+/// O(1) indexed wrapper over `Vec<IgnoreRule>` preserving exact git last-match-wins semantics,
+/// including negated rules, dir-only rules, anchored globs, and nested `.gitignore` push/pop.
+struct IgnoreMatcher {
+    rules: Vec<IgnoreRule>,
+    slow_indices: Vec<usize>,
+    negated_indices: Vec<usize>,
+    literal_hits: HashMap<String, Vec<(usize, bool)>>,
+    ext_hits: HashMap<String, Vec<(usize, bool)>>,
+    rollback_keys: Vec<(usize, IgnoreRollbackKind)>,
+}
+
+impl IgnoreMatcher {
+    fn new() -> Self {
+        Self {
+            rules: Vec::with_capacity(128),
+            slow_indices: Vec::with_capacity(32),
+            negated_indices: Vec::with_capacity(16),
+            literal_hits: HashMap::with_capacity(64),
+            ext_hits: HashMap::with_capacity(32),
+            rollback_keys: Vec::with_capacity(96),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    fn extend_from_slice(&mut self, rules: &[IgnoreRule]) {
+        for r in rules {
+            self.push_rule(r.clone());
+        }
+    }
+
+    fn parse_lines(&mut self, content: &str, base_dir: &str) {
+        let mut parsed = Vec::new();
+        parse_gitignore_lines(content, base_dir, &mut parsed);
+        for r in parsed {
+            self.push_rule(r);
+        }
+    }
+
+    fn push_rule(&mut self, rule: IgnoreRule) {
+        let idx = self.rules.len();
+        if rule.negated {
+            self.negated_indices.push(idx);
+        }
+        if !rule.negated && !rule.anchored && rule.base_dir.is_empty() {
+            if rule.is_literal {
+                let key = rule.pattern.clone();
+                self.literal_hits.entry(key.clone()).or_default().push((idx, rule.dir_only));
+                self.rollback_keys.push((idx, IgnoreRollbackKind::Literal(key)));
+                self.rules.push(rule);
+                return;
+            }
+            if let Some(ext) = rule.pattern.strip_prefix("*.") {
+                if !ext.is_empty() && !ext.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\' | b'.')) {
+                    let key = ext.to_string();
+                    self.ext_hits.entry(key.clone()).or_default().push((idx, rule.dir_only));
+                    self.rollback_keys.push((idx, IgnoreRollbackKind::Ext(key)));
+                    self.rules.push(rule);
+                    return;
+                }
+            }
+        }
+        self.slow_indices.push(idx);
+        self.rules.push(rule);
+    }
+
+    fn truncate(&mut self, saved_len: usize) {
+        if self.rules.len() <= saved_len {
+            return;
+        }
+        self.rules.truncate(saved_len);
+        while self.slow_indices.last().is_some_and(|&i| i >= saved_len) {
+            self.slow_indices.pop();
+        }
+        while self.negated_indices.last().is_some_and(|&i| i >= saved_len) {
+            self.negated_indices.pop();
+        }
+        while self.rollback_keys.last().is_some_and(|(i, _)| *i >= saved_len) {
+            if let Some((_, kind)) = self.rollback_keys.pop() {
+                match kind {
+                    IgnoreRollbackKind::Literal(k) => {
+                        if let Some(v) = self.literal_hits.get_mut(&k) {
+                            v.pop();
+                            if v.is_empty() {
+                                self.literal_hits.remove(&k);
+                            }
+                        }
+                    }
+                    IgnoreRollbackKind::Ext(k) => {
+                        if let Some(v) = self.ext_hits.get_mut(&k) {
+                            v.pop();
+                            if v.is_empty() {
+                                self.ext_hits.remove(&k);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_ignored(&self, rel_lower: &str, is_dir: bool) -> bool {
+        let basename = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
+
+        let mut best_fast: Option<usize> = None;
+        if let Some(entries) = self.literal_hits.get(basename) {
+            for &(idx, dir_only) in entries.iter().rev() {
+                if !dir_only || is_dir {
+                    best_fast = Some(idx);
+                    break;
+                }
+            }
+        }
+        if let Some((_, ext)) = basename.rsplit_once('.') {
+            if let Some(entries) = self.ext_hits.get(ext) {
+                for &(idx, dir_only) in entries.iter().rev() {
+                    if !dir_only || is_dir {
+                        best_fast = Some(match best_fast {
+                            Some(prev) => prev.max(idx),
+                            None => idx,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(f_idx) = best_fast {
+            if self.negated_indices.last().copied().is_none_or(|n_idx| n_idx < f_idx) {
+                return true;
+            }
+        }
+
+        for &idx in self.slow_indices.iter().rev() {
+            if best_fast.is_some_and(|f_idx| idx < f_idx) {
+                return true;
+            }
+            let rule = &self.rules[idx];
+            if rule_matches(rule, rel_lower, basename, is_dir) {
+                return !rule.negated;
+            }
+        }
+        best_fast.is_some()
+    }
 }
 
 /// Matches pre-split gitignore segments (supporting `**`) against a relative path with zero heap allocations.
@@ -2019,7 +2178,7 @@ pub fn fast_scan_worktrees_batch(
 
     let workers = if worker_count == 0 {
         let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-        cores.clamp(4, 8)
+        cores.clamp(8, 24)
     } else {
         worker_count.clamp(1, 32)
     };
@@ -2049,6 +2208,7 @@ pub fn fast_scan_worktrees_batch(
         let cancel = Arc::clone(&local_cancel);
 
         handles.push(thread::spawn(move || {
+            let mut scratch = WorkerScanScratch::new();
             let is_canceled = || -> bool {
                 if cancel.load(Ordering::Relaxed) {
                     return true;
@@ -2081,6 +2241,7 @@ pub fn fast_scan_worktrees_batch(
                     &repo_cache,
                     tc,
                     &size_queue,
+                    &mut scratch,
                     &is_canceled,
                 );
 
@@ -2279,6 +2440,26 @@ pub fn fast_scan_worktrees_batch(
     }
 }
 
+struct WorkerScanScratch {
+    pattern_buf: Vec<u16>,
+    dir_wide_buf: Vec<u16>,
+    rel_buf: String,
+    read_buf: Vec<u8>,
+    lf_buf: Vec<u8>,
+}
+
+impl WorkerScanScratch {
+    fn new() -> Self {
+        Self {
+            pattern_buf: Vec::with_capacity(512),
+            dir_wide_buf: Vec::with_capacity(512),
+            rel_buf: String::with_capacity(256),
+            read_buf: Vec::with_capacity(64 * 1024),
+            lf_buf: Vec::with_capacity(64 * 1024),
+        }
+    }
+}
+
 fn scan_single_worktree<F: Fn() -> bool>(
     target_idx: usize,
     target: &ScanTargetInput,
@@ -2286,6 +2467,7 @@ fn scan_single_worktree<F: Fn() -> bool>(
     repo_cache: &HashMap<String, RepoScanCacheEntry>,
     tc: &TargetCounters,
     size_queue: &BatchWalkQueue,
+    scratch: &mut WorkerScanScratch,
     is_canceled: &F,
 ) -> (i32, bool, u32) {
     let wt_utf16: Vec<u16> = target.worktree_path.encode_utf16().collect();
@@ -2298,11 +2480,11 @@ fn scan_single_worktree<F: Fn() -> bool>(
         return (-1, false, FALLBACK_IO_ERROR);
     }
 
-    let root_no_nul = root_nul[..root_nul.len() - 1].to_vec();
+    let root_no_nul = &root_nul[..root_nul.len() - 1];
     tc.dirs.store(1, Ordering::Relaxed);
 
     // Try preparing pure-Rust git status if requested.
-    let mut index_opt: Option<(ParsedIndex, (u32, u32), GitAttrFlags, Vec<IgnoreRule>)> = None;
+    let mut index_opt: Option<(ParsedIndex, (u32, u32), GitAttrFlags, IgnoreMatcher)> = None;
     let mut early_fallback_reason = FALLBACK_NONE;
 
     if target.check_status {
@@ -2317,18 +2499,19 @@ fn scan_single_worktree<F: Fn() -> bool>(
                 } else {
                     let idx_mtime = get_file_mtime_unix(idx_path).unwrap_or((0, 0));
                     let mut attr_flags = parse_gitattributes_file(&Path::new(&target.worktree_path).join(".gitattributes"));
-                    let mut rules = global_ignores.to_vec();
+                    let mut matcher = IgnoreMatcher::new();
+                    matcher.extend_from_slice(global_ignores);
                     if let Some(cached) = repo_cache.get(&target.repo_git_dir) {
                         attr_flags.merge(cached.attr_flags);
-                        rules.extend_from_slice(&cached.exclude_rules);
+                        matcher.extend_from_slice(&cached.exclude_rules);
                     } else if !target.repo_git_dir.is_empty() {
                         let repo_git = Path::new(&target.repo_git_dir);
                         attr_flags.merge(parse_gitattributes_file(&repo_git.join("info").join("attributes")));
                         if let Ok(ex_text) = fs::read_to_string(repo_git.join("info").join("exclude")) {
-                            parse_gitignore_lines(&ex_text, "", &mut rules);
+                            matcher.parse_lines(&ex_text, "");
                         }
                     }
-                    index_opt = Some((parsed, idx_mtime, attr_flags, rules));
+                    index_opt = Some((parsed, idx_mtime, attr_flags, matcher));
                 }
             } else {
                 early_fallback_reason = FALLBACK_IO_ERROR;
@@ -2339,16 +2522,20 @@ fn scan_single_worktree<F: Fn() -> bool>(
     }
 
     // If we cannot resolve status in Rust, simply offload the root dir to size_queue (if sizing requested).
-    let Some((mut index, idx_mtime, attr_flags, mut rules)) = index_opt else {
+    let Some((mut index, idx_mtime, attr_flags, mut matcher)) = index_opt else {
         if target.measure_size {
             tc.pending.fetch_add(1, Ordering::AcqRel);
             size_queue.push_one(BatchWalkJob {
                 target_idx,
-                path_no_nul: root_no_nul,
+                path_no_nul: root_no_nul.to_vec(),
             });
         }
         return (-1, false, early_fallback_reason);
     };
+
+    scratch.dir_wide_buf.clear();
+    scratch.dir_wide_buf.extend_from_slice(root_no_nul);
+    scratch.rel_buf.clear();
 
     let mut state = StatusWalkState {
         target_idx,
@@ -2362,13 +2549,10 @@ fn scan_single_worktree<F: Fn() -> bool>(
         modified_count: 0,
         untracked_count: 0,
         fallback_reason: FALLBACK_NONE,
-        pattern_buf: Vec::with_capacity(512),
-        rel_buf: String::with_capacity(256),
-        read_buf: Vec::with_capacity(64 * 1024),
-        lf_buf: Vec::with_capacity(64 * 1024),
+        scratch,
     };
 
-    walk_tracked_dir(&mut state, &root_no_nul, false, &mut rules, is_canceled);
+    walk_tracked_dir(&mut state, false, &mut matcher, is_canceled);
 
     if is_canceled() {
         return (-1, false, FALLBACK_IO_ERROR);
@@ -2401,10 +2585,7 @@ struct StatusWalkState<'a> {
     modified_count: i32,
     untracked_count: i32,
     fallback_reason: u32,
-    pattern_buf: Vec<u16>,
-    rel_buf: String,
-    read_buf: Vec<u8>,
-    lf_buf: Vec<u8>,
+    scratch: &'a mut WorkerScanScratch,
 }
 
 struct DirChildEntry {
@@ -2434,9 +2615,9 @@ fn read_dir_children(dir_no_nul: &[u16], pattern_buf: &mut Vec<u16>, tc: &Target
     pattern_buf.push(0);
 
     let mut listing = DirListing {
-        entries: Vec::new(),
-        wide_arena: Vec::new(),
-        lower_arena: String::new(),
+        entries: Vec::with_capacity(32),
+        wide_arena: Vec::with_capacity(512),
+        lower_arena: String::with_capacity(512),
         gitignore_wide: None,
     };
 
@@ -2467,14 +2648,23 @@ fn read_dir_children(dir_no_nul: &[u16], pattern_buf: &mut Vec<u16>, tc: &Target
             let wide_len = name.len() as u32;
 
             let lower_start = listing.lower_arena.len() as u32;
-            for ch_res in std::char::decode_utf16(name.iter().copied()) {
-                let ch = ch_res.unwrap_or('\u{FFFD}');
-                listing.lower_arena.push(ch.to_ascii_lowercase());
+            let all_ascii = name.iter().all(|&u| u < 0x80);
+            if all_ascii {
+                listing.lower_arena.reserve(name.len());
+                for &u in name {
+                    listing.lower_arena.push((u as u8).to_ascii_lowercase() as char);
+                }
+            } else {
+                for ch_res in std::char::decode_utf16(name.iter().copied()) {
+                    let ch = ch_res.unwrap_or('\u{FFFD}');
+                    listing.lower_arena.push(ch.to_ascii_lowercase());
+                }
             }
             let lower_len = (listing.lower_arena.len() as u32) - lower_start;
 
             let attrs = find_data.dwFileAttributes;
             if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+                && lower_len == 10
                 && &listing.lower_arena[lower_start as usize..(lower_start + lower_len) as usize] == ".gitignore"
             {
                 listing.gitignore_wide = Some((wide_start, wide_len));
@@ -2500,37 +2690,36 @@ fn read_dir_children(dir_no_nul: &[u16], pattern_buf: &mut Vec<u16>, tc: &Target
     listing
 }
 
-fn join_no_nul(parent: &[u16], child: &[u16]) -> Vec<u16> {
-    let mut full = Vec::with_capacity(parent.len() + child.len() + 2);
-    full.extend_from_slice(parent);
-    if !full.ends_with(&[b'\\' as u16]) {
-        full.push(b'\\' as u16);
+#[inline]
+fn push_wide_child(buf: &mut Vec<u16>, child: &[u16]) {
+    if !buf.ends_with(&[b'\\' as u16]) {
+        buf.push(b'\\' as u16);
     }
-    full.extend_from_slice(child);
-    full
+    buf.extend_from_slice(child);
 }
 
 fn walk_tracked_dir<F: Fn() -> bool>(
     state: &mut StatusWalkState<'_>,
-    dir_no_nul: &[u16],
     parent_ignored: bool,
-    rules: &mut Vec<IgnoreRule>,
+    matcher: &mut IgnoreMatcher,
     is_canceled: &F,
 ) {
     if is_canceled() {
         return;
     }
 
-    let listing = read_dir_children(dir_no_nul, &mut state.pattern_buf, state.tc);
-    let saved_rule_len = rules.len();
-    let saved_rel_len = state.rel_buf.len();
+    let listing = read_dir_children(&state.scratch.dir_wide_buf, &mut state.scratch.pattern_buf, state.tc);
+    let saved_rule_len = matcher.len();
+    let saved_rel_len = state.scratch.rel_buf.len();
+    let saved_wide_len = state.scratch.dir_wide_buf.len();
 
     // Load .gitignore in this directory before checking children.
     if let Some((gs, gl)) = listing.gitignore_wide {
-        let gi_wide = join_no_nul(dir_no_nul, &listing.wide_arena[gs as usize..(gs + gl) as usize]);
-        let gi_path = PathBuf::from(OsString::from_wide(&gi_wide));
+        push_wide_child(&mut state.scratch.dir_wide_buf, &listing.wide_arena[gs as usize..(gs + gl) as usize]);
+        let gi_path = PathBuf::from(OsString::from_wide(&state.scratch.dir_wide_buf));
+        state.scratch.dir_wide_buf.truncate(saved_wide_len);
         if let Ok(content) = fs::read_to_string(gi_path) {
-            parse_gitignore_lines(&content, &state.rel_buf, rules);
+            matcher.parse_lines(&content, &state.scratch.rel_buf);
         }
     }
 
@@ -2550,11 +2739,11 @@ fn walk_tracked_dir<F: Fn() -> bool>(
         let is_reparse = (child.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         let name_lower = &listing.lower_arena[child.lower_start as usize..(child.lower_start + child.lower_len) as usize];
 
-        state.rel_buf.truncate(saved_rel_len);
+        state.scratch.rel_buf.truncate(saved_rel_len);
         if saved_rel_len > 0 {
-            state.rel_buf.push('/');
+            state.scratch.rel_buf.push('/');
         }
-        state.rel_buf.push_str(name_lower);
+        state.scratch.rel_buf.push_str(name_lower);
 
         if !is_dir {
             lb = lb.saturating_add(child.size);
@@ -2568,7 +2757,7 @@ fn walk_tracked_dir<F: Fn() -> bool>(
                 continue;
             }
 
-            if let Some(entry) = state.index.entries.get_mut(state.rel_buf.as_str()) {
+            if let Some(entry) = state.index.entries.get_mut(state.scratch.rel_buf.as_str()) {
                 entry.seen = true;
                 if !entry.skip_check {
                     let stat_matches = child.mtime.0 == entry.mtime_sec
@@ -2579,16 +2768,18 @@ fn walk_tracked_dir<F: Fn() -> bool>(
 
                     if !stat_matches {
                         let name_wide = &listing.wide_arena[child.wide_start as usize..(child.wide_start + child.wide_len) as usize];
-                        let full_wide = join_no_nul(dir_no_nul, name_wide);
-                        match verify_file_content(
-                            &full_wide,
+                        push_wide_child(&mut state.scratch.dir_wide_buf, name_wide);
+                        let res = verify_file_content(
+                            &state.scratch.dir_wide_buf,
                             child.size,
                             &entry.oid,
                             state.autocrlf,
                             state.attr_flags,
-                            &mut state.read_buf,
-                            &mut state.lf_buf,
-                        ) {
+                            &mut state.scratch.read_buf,
+                            &mut state.scratch.lf_buf,
+                        );
+                        state.scratch.dir_wide_buf.truncate(saved_wide_len);
+                        match res {
                             FileCheckResult::Clean => {}
                             FileCheckResult::Modified => state.modified_count += 1,
                             FileCheckResult::FallbackFilter => state.fallback_reason = FALLBACK_GITATTRIBUTES_FILTER,
@@ -2596,16 +2787,16 @@ fn walk_tracked_dir<F: Fn() -> bool>(
                         }
                     }
                 }
-            } else if !parent_ignored && !is_path_ignored(&state.rel_buf, false, rules) {
+            } else if !parent_ignored && !matcher.is_ignored(&state.scratch.rel_buf, false) {
                 state.untracked_count += 1;
             }
         } else {
             if is_reparse {
                 if state.fallback_reason == FALLBACK_NONE {
-                    let rel = state.rel_buf.as_str();
+                    let rel = state.scratch.rel_buf.as_str();
                     if state.index.entries.contains_key(rel)
                         || state.index.tracked_dirs.contains(rel)
-                        || (!parent_ignored && !is_path_ignored(rel, true, rules))
+                        || (!parent_ignored && !matcher.is_ignored(rel, true))
                     {
                         state.fallback_reason = FALLBACK_UNTRACKED_REPARSE;
                     }
@@ -2618,7 +2809,9 @@ fn walk_tracked_dir<F: Fn() -> bool>(
 
             if name_lower == ".git" {
                 if state.measure_size {
-                    let child_wide = join_no_nul(dir_no_nul, name_wide);
+                    push_wide_child(&mut state.scratch.dir_wide_buf, name_wide);
+                    let child_wide = state.scratch.dir_wide_buf.clone();
+                    state.scratch.dir_wide_buf.truncate(saved_wide_len);
                     state.tc.pending.fetch_add(1, Ordering::AcqRel);
                     state.size_queue.push_one(BatchWalkJob {
                         target_idx: state.target_idx,
@@ -2629,13 +2822,15 @@ fn walk_tracked_dir<F: Fn() -> bool>(
             }
 
             // Typechange: file in index replaced by directory on disk -> fallback to git.
-            if state.fallback_reason == FALLBACK_NONE && state.index.entries.contains_key(state.rel_buf.as_str()) {
+            if state.fallback_reason == FALLBACK_NONE && state.index.entries.contains_key(state.scratch.rel_buf.as_str()) {
                 state.fallback_reason = FALLBACK_SPECIAL_INDEX_ENTRY;
             }
 
             if state.fallback_reason != FALLBACK_NONE {
                 if state.measure_size {
-                    let child_wide = join_no_nul(dir_no_nul, name_wide);
+                    push_wide_child(&mut state.scratch.dir_wide_buf, name_wide);
+                    let child_wide = state.scratch.dir_wide_buf.clone();
+                    state.scratch.dir_wide_buf.truncate(saved_wide_len);
                     state.tc.pending.fetch_add(1, Ordering::AcqRel);
                     state.size_queue.push_one(BatchWalkJob {
                         target_idx: state.target_idx,
@@ -2645,16 +2840,19 @@ fn walk_tracked_dir<F: Fn() -> bool>(
                 continue;
             }
 
-            let child_is_tracked = state.index.tracked_dirs.contains(state.rel_buf.as_str());
-            let child_ignored = parent_ignored || is_path_ignored(&state.rel_buf, true, rules);
+            let child_is_tracked = state.index.tracked_dirs.contains(state.scratch.rel_buf.as_str());
+            let child_ignored = parent_ignored || matcher.is_ignored(&state.scratch.rel_buf, true);
 
             if child_is_tracked {
-                let child_wide = join_no_nul(dir_no_nul, name_wide);
-                walk_tracked_dir(state, &child_wide, child_ignored, rules, is_canceled);
+                push_wide_child(&mut state.scratch.dir_wide_buf, name_wide);
+                walk_tracked_dir(state, child_ignored, matcher, is_canceled);
+                state.scratch.dir_wide_buf.truncate(saved_wide_len);
             } else if child_ignored {
                 // Zero untracked files here; offload directory sizing to parallel pool if requested.
                 if state.measure_size {
-                    let child_wide = join_no_nul(dir_no_nul, name_wide);
+                    push_wide_child(&mut state.scratch.dir_wide_buf, name_wide);
+                    let child_wide = state.scratch.dir_wide_buf.clone();
+                    state.scratch.dir_wide_buf.truncate(saved_wide_len);
                     state.tc.pending.fetch_add(1, Ordering::AcqRel);
                     state.size_queue.push_one(BatchWalkJob {
                         target_idx: state.target_idx,
@@ -2664,8 +2862,9 @@ fn walk_tracked_dir<F: Fn() -> bool>(
             } else {
                 // Untracked candidate directory: git status --porcelain prints ONE `?? dir/` line
                 // iff it contains at least one non-ignored file (or nested .git).
-                let child_wide = join_no_nul(dir_no_nul, name_wide);
-                let has_untracked = probe_untracked_dir(state, &child_wide, rules, is_canceled);
+                push_wide_child(&mut state.scratch.dir_wide_buf, name_wide);
+                let has_untracked = probe_untracked_dir(state, matcher, is_canceled);
+                state.scratch.dir_wide_buf.truncate(saved_wide_len);
                 if has_untracked && state.fallback_reason == FALLBACK_NONE {
                     state.untracked_count += 1;
                 }
@@ -2673,7 +2872,7 @@ fn walk_tracked_dir<F: Fn() -> bool>(
         }
     }
 
-    state.rel_buf.truncate(saved_rel_len);
+    state.scratch.rel_buf.truncate(saved_rel_len);
 
     if lb > 0 {
         state.tc.bytes.fetch_add(lb, Ordering::Relaxed);
@@ -2685,30 +2884,31 @@ fn walk_tracked_dir<F: Fn() -> bool>(
         state.tc.dirs.fetch_add(ld, Ordering::Relaxed);
     }
 
-    rules.truncate(saved_rule_len);
+    matcher.truncate(saved_rule_len);
 }
 
 /// Inspects an untracked, non-ignored directory to check if it contains at least one non-ignored file
 /// (or nested `.git`), while simultaneously accounting for bytes/offloading sizing if `measure_size` is set.
 fn probe_untracked_dir<F: Fn() -> bool>(
     state: &mut StatusWalkState<'_>,
-    dir_no_nul: &[u16],
-    rules: &mut Vec<IgnoreRule>,
+    matcher: &mut IgnoreMatcher,
     is_canceled: &F,
 ) -> bool {
     if is_canceled() {
         return false;
     }
 
-    let listing = read_dir_children(dir_no_nul, &mut state.pattern_buf, state.tc);
-    let saved_rule_len = rules.len();
-    let saved_rel_len = state.rel_buf.len();
+    let listing = read_dir_children(&state.scratch.dir_wide_buf, &mut state.scratch.pattern_buf, state.tc);
+    let saved_rule_len = matcher.len();
+    let saved_rel_len = state.scratch.rel_buf.len();
+    let saved_wide_len = state.scratch.dir_wide_buf.len();
 
     if let Some((gs, gl)) = listing.gitignore_wide {
-        let gi_wide = join_no_nul(dir_no_nul, &listing.wide_arena[gs as usize..(gs + gl) as usize]);
-        let gi_path = PathBuf::from(OsString::from_wide(&gi_wide));
+        push_wide_child(&mut state.scratch.dir_wide_buf, &listing.wide_arena[gs as usize..(gs + gl) as usize]);
+        let gi_path = PathBuf::from(OsString::from_wide(&state.scratch.dir_wide_buf));
+        state.scratch.dir_wide_buf.truncate(saved_wide_len);
         if let Ok(content) = fs::read_to_string(gi_path) {
-            parse_gitignore_lines(&content, &state.rel_buf, rules);
+            matcher.parse_lines(&content, &state.scratch.rel_buf);
         }
     }
 
@@ -2729,23 +2929,23 @@ fn probe_untracked_dir<F: Fn() -> bool>(
         let is_reparse = (child.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         let name_lower = &listing.lower_arena[child.lower_start as usize..(child.lower_start + child.lower_len) as usize];
 
-        state.rel_buf.truncate(saved_rel_len);
+        state.scratch.rel_buf.truncate(saved_rel_len);
         if saved_rel_len > 0 {
-            state.rel_buf.push('/');
+            state.scratch.rel_buf.push('/');
         }
-        state.rel_buf.push_str(name_lower);
+        state.scratch.rel_buf.push_str(name_lower);
 
         if !is_dir {
             lb = lb.saturating_add(child.size);
             lf += 1;
             if name_lower == ".git" {
                 found_untracked = true;
-            } else if !found_untracked && !is_path_ignored(&state.rel_buf, false, rules) {
+            } else if !found_untracked && !matcher.is_ignored(&state.scratch.rel_buf, false) {
                 found_untracked = true;
             }
         } else {
             if is_reparse {
-                if !found_untracked && !is_path_ignored(&state.rel_buf, true, rules) {
+                if !found_untracked && !matcher.is_ignored(&state.scratch.rel_buf, true) {
                     state.fallback_reason = FALLBACK_UNTRACKED_REPARSE;
                 }
                 continue;
@@ -2756,7 +2956,9 @@ fn probe_untracked_dir<F: Fn() -> bool>(
             if name_lower == ".git" {
                 found_untracked = true;
                 if state.measure_size {
-                    let child_wide = join_no_nul(dir_no_nul, name_wide);
+                    push_wide_child(&mut state.scratch.dir_wide_buf, name_wide);
+                    let child_wide = state.scratch.dir_wide_buf.clone();
+                    state.scratch.dir_wide_buf.truncate(saved_wide_len);
                     state.tc.pending.fetch_add(1, Ordering::AcqRel);
                     state.size_queue.push_one(BatchWalkJob {
                         target_idx: state.target_idx,
@@ -2770,16 +2972,20 @@ fn probe_untracked_dir<F: Fn() -> bool>(
                 // Already proven this untracked parent dir has non-ignored content!
                 // Offload remaining subtree sizing to parallel pool if sizing is enabled.
                 if state.measure_size {
-                    let child_wide = join_no_nul(dir_no_nul, name_wide);
+                    push_wide_child(&mut state.scratch.dir_wide_buf, name_wide);
+                    let child_wide = state.scratch.dir_wide_buf.clone();
+                    state.scratch.dir_wide_buf.truncate(saved_wide_len);
                     state.tc.pending.fetch_add(1, Ordering::AcqRel);
                     state.size_queue.push_one(BatchWalkJob {
                         target_idx: state.target_idx,
                         path_no_nul: child_wide,
                     });
                 }
-            } else if is_path_ignored(&state.rel_buf, true, rules) {
+            } else if matcher.is_ignored(&state.scratch.rel_buf, true) {
                 if state.measure_size {
-                    let child_wide = join_no_nul(dir_no_nul, name_wide);
+                    push_wide_child(&mut state.scratch.dir_wide_buf, name_wide);
+                    let child_wide = state.scratch.dir_wide_buf.clone();
+                    state.scratch.dir_wide_buf.truncate(saved_wide_len);
                     state.tc.pending.fetch_add(1, Ordering::AcqRel);
                     state.size_queue.push_one(BatchWalkJob {
                         target_idx: state.target_idx,
@@ -2787,15 +2993,16 @@ fn probe_untracked_dir<F: Fn() -> bool>(
                     });
                 }
             } else {
-                let child_wide = join_no_nul(dir_no_nul, name_wide);
-                if probe_untracked_dir(state, &child_wide, rules, is_canceled) {
+                push_wide_child(&mut state.scratch.dir_wide_buf, name_wide);
+                if probe_untracked_dir(state, matcher, is_canceled) {
                     found_untracked = true;
                 }
+                state.scratch.dir_wide_buf.truncate(saved_wide_len);
             }
         }
     }
 
-    state.rel_buf.truncate(saved_rel_len);
+    state.scratch.rel_buf.truncate(saved_rel_len);
 
     if lb > 0 {
         state.tc.bytes.fetch_add(lb, Ordering::Relaxed);
@@ -2807,7 +3014,7 @@ fn probe_untracked_dir<F: Fn() -> bool>(
         state.tc.dirs.fetch_add(ld, Ordering::Relaxed);
     }
 
-    rules.truncate(saved_rule_len);
+    matcher.truncate(saved_rule_len);
     found_untracked
 }
 
@@ -2892,6 +3099,35 @@ mod tests {
         assert!(is_path_ignored("a/b/dist/out.js", false, &rules));
         assert!(is_path_ignored("src/a1.txt", false, &rules));
         assert!(!is_path_ignored("src/d1.txt", false, &rules));
+
+        // Verify O(1) IgnoreMatcher matches linear scan identically including push/truncate.
+        let mut matcher = IgnoreMatcher::new();
+        matcher.extend_from_slice(&rules);
+        let probes = [
+            ("node_modules", true),
+            ("node_modules", false),
+            ("sub/node_modules", true),
+            ("sub/debug.log", false),
+            ("important.log", false),
+            ("sub/important.log", false),
+            ("build", false),
+            ("sub/build", false),
+            ("a/b/dist/out.js", false),
+            ("src/a1.txt", false),
+            ("src/d1.txt", false),
+            ("clean.rs", false),
+        ];
+        for (p, is_dir) in probes {
+            assert_eq!(matcher.is_ignored(p, is_dir), is_path_ignored(p, is_dir, &rules), "mismatch for {p} ({is_dir})");
+        }
+        let saved = matcher.len();
+        matcher.parse_lines("important.log\n*.tmp\n!keep.tmp\n", "");
+        assert!(matcher.is_ignored("important.log", false));
+        assert!(matcher.is_ignored("foo.tmp", false));
+        assert!(!matcher.is_ignored("keep.tmp", false));
+        matcher.truncate(saved);
+        assert!(!matcher.is_ignored("important.log", false));
+        assert!(!matcher.is_ignored("foo.tmp", false));
     }
 
     #[test]

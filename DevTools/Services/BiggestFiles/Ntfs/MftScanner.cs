@@ -23,16 +23,24 @@ public sealed class MftScanner
         using var diskScope = ScanGate.ForDisks(DiskCapacityInventory.ReadBackingDiskNumbers(Path.GetPathRoot(root)));
         using var scan = await MftTableLoader.EnterScanAsync(cancellationToken).ConfigureAwait(false);
 
+        var isVolumeRoot = string.Equals(
+            TrimTrailingSeparators(root),
+            TrimTrailingSeparators(FolderTree.NormalizeRoot(root)),
+            StringComparison.OrdinalIgnoreCase);
+
         var result = await MftTableLoader.UseVolumeAsync(
             root,
-            (parsed, _ , elapsed) => progress?.Report(new BiggestFilesProgress(
-                "Reading MFT", parsed, 0, elapsed,
-                ComputeRate(parsed, elapsed), Array.Empty<FileSizeHit>(), IsCompleted: false)),
+            reportProgress: null,
             stopwatch,
             cancellationToken,
             keepFileNames: true,
             requestedLargestFiles: request.TopCount,
-            table => RankFiles(table, root, request.TopCount, stopwatch, cancellationToken)).ConfigureAwait(false);
+            table => RankFiles(table, root, request.TopCount, stopwatch, cancellationToken),
+            volumeShare: 1,
+            trackBiggestFilesCount: isVolumeRoot ? request.TopCount : 0,
+            reportProgressWithBiggest: (parsed, _, elapsed, biggest) => progress?.Report(new BiggestFilesProgress(
+                "Reading MFT", parsed, 0, elapsed,
+                ComputeRate(parsed, elapsed), biggest ?? Array.Empty<FileSizeHit>(), IsCompleted: false))).ConfigureAwait(false);
         progress?.Report(new BiggestFilesProgress(
             "Done", result.FilesSeen, result.BytesSeen, result.Elapsed,
             ComputeRate(result.FilesSeen, result.Elapsed), result.Top, IsCompleted: true));

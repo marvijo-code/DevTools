@@ -4,6 +4,7 @@ on:
   workflow_run:
     workflows: ["Secret scan"]
     types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       simulate_workflow:
